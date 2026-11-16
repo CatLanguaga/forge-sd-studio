@@ -319,11 +319,15 @@ function vaeOverride(name) {
 
 async function loadServer() {
   try {
-    const [models, vaes, loras, samplers, schedulers, upscalers, latent, scripts, opts] = await Promise.all([
+    const [models, vaes, loras, allSamplers, schedulers, upscalers, latent, scripts, opts] = await Promise.all([
       api('/sdapi/v1/sd-models'), loadVaes(), api('/sdapi/v1/loras').catch(() => []),
       api('/sdapi/v1/samplers'), api('/sdapi/v1/schedulers').catch(() => []), api('/sdapi/v1/upscalers'),
       api('/sdapi/v1/latent-upscale-modes').catch(() => []), api('/sdapi/v1/scripts').catch(() => ({})), api('/sdapi/v1/options'),
     ]);
+    // Hide rectified-flow samplers (Forge Neo: "DPM++ 2s a RF", alias "Flux Realistic"). They are meant
+    // for flow models (Flux, Anima…) and on SDXL return a flat gray image, but Neo lists them with no flag.
+    // Studio only drives SDXL for now; revisit when flow models are supported (fase 2).
+    const samplers = allSamplers.filter((s) => !/ RF$|^Flux Realistic$/i.test(s.name));
     const loraNames = await api('/studio/api/lora-names').catch(() => ({}));
     const pv = await api('/studio/api/previews').catch(() => null);
     S.previews = pv ? { checkpoint: new Set(pv.checkpoint), lora: new Set(pv.lora) } : null;
