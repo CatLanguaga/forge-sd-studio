@@ -11,8 +11,11 @@ Registers on app start:
   DELETE /studio/api/presets/{id}       -> delete a saved config
   GET  /studio/api/lora-names           -> {lora name: display name} chosen in the UI
   POST /studio/api/lora-names           -> set/clear a LoRA's display name (file is NOT renamed)
-  POST /studio/api/switch-checkpoint    -> save checkpoint to config and restart the server with it
+  POST /studio/api/switch-checkpoint    -> reForge: save checkpoint to config and restart the server with it
                                            (hot-swapping SDXL models leaks RAM and segfaults; see relaunch.py)
+                                           Forge Neo: switch in place (lazy load on next generation, no restart)
+
+Works on reForge and on Forge Neo (detected at runtime; see _neo_main_entry and studio.js loadVaes).
 
 Generation itself goes through the official /sdapi/v1/* API (requires --api).
 """
@@ -113,6 +116,24 @@ def _save_presets(items):
 
 # ---------------------------------------------------------------- checkpoint switch (restart)
 
+def _neo_main_entry():
+    """
+    Return Forge Neo's `modules_forge.main_entry` module, or None on reForge/A1111.
+
+    Neo loads models lazily: `checkpoint_change()` only records the new checkpoint and
+    `forge_model_reload()` swaps it (unloading the old one first) at the next generation.
+    reForge has no `modules_forge/main_entry.py`, so the import fails there and the
+    restart path below is used instead.
+    """
+    try:
+        from modules_forge import main_entry
+    except Exception:
+        return None
+    if hasattr(main_entry, "checkpoint_change") and hasattr(main_entry, "refresh_model_loading_parameters"):
+        return main_entry
+    return None
+
+
 def _restart_with_checkpoint(title: str, host: str, port: int):
     """
     Persist `title` as sd_model_checkpoint and restart reForge so it loads in a clean process.
@@ -123,6 +144,11 @@ def _restart_with_checkpoint(title: str, host: str, port: int):
     - Exits this process shortly after, giving the HTTP response time to be sent.
     """
     shared.opts.data["sd_model_checkpoint"] = title
+    # Forge Neo also remembers a checkpoint per UI preset and re-applies it when the classic UI
+    # loads in a browser; keep it in sync so opening that UI does not revert the switch.
+    preset = shared.opts.data.get("forge_preset")
+    if preset:
+        shared.opts.data[f"forge_checkpoint_{preset}"] = title
     shared.opts.save(shared.config_filename)
 
     root = os.path.dirname(os.path.dirname(EXT_DIR))  # extensions/sd-studio -> reForge root
@@ -288,7 +314,14 @@ def on_app_started(_demo, app: FastAPI):
             raise HTTPException(404, "checkpoint not found")
         if shared.opts.sd_model_checkpoint == info.title:
             return {"restart": False, "title": info.title}
-        port = request.url.port or getattr(shared.cmd_opts, "port", None) or 7860
+        neo = _neo_main_entry()
+        if neo is not None:
+            # Forge Neo: no restart. The swap (old model unloaded first) happens lazily on the next
+            # generation, so that first generation also pays the load time.
+            # preset is passed so the classic UI shows/keeps the same checkpoint.
+            neo.checkpoint_change(info.title, preset=getattr(shared.opts, "forge_preset", None), save=True, refresh=True)
+            return {"restart": False, "title": info.title}
+        port =request.url.port or getattr(shared.cmd_opts, "port", None) or 7860
         _restart_with_checkpoint(info.title, "127.0.0.1", int(port))
         return {"restart": True, "title": info.title}
 

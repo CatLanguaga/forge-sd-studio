@@ -125,6 +125,7 @@ const S = {
   st: { ...DEFAULTS, ...store.get('studio.settings', {}) },
   models: [], vaes: [], loras: [], loraNames: {}, samplers: [], schedulers: [], upscalers: [],
   hasAD: false, apiOk: false, model: '', ultra: '',
+  neo: false, // true when the server is Forge Neo (detected in loadVaes(): no /sdapi/v1/sd-vae route)
   queue: [], running: null, lastRecord: null, coverBust: Date.now(),
   previews: null, // {checkpoint:Set, lora:Set} of names with a cover; null = unknown -> always try
   base: null, // { dataURL, blob, w, h, src, info } - session only (too heavy for localStorage)
@@ -288,10 +289,38 @@ function bindInputs() {
 }
 
 /* ======================================================================= server data */
+/**
+ * VAE list for the current backend. Sets S.neo as a side effect.
+ * - reForge / A1111: GET /sdapi/v1/sd-vae -> [{model_name, filename}].
+ * - Forge Neo: that route was removed; GET /sdapi/v1/sd-modules returns VAEs AND text encoders mixed,
+ *   so keep only files living in a "VAE" folder (Neo scans models/VAE + --vae-dirs for VAEs,
+ *   models/text_encoder + --text-encoder-dirs for text encoders).
+ * @returns {Promise<Array<{model_name: string, filename: string}>>}
+ */
+async function loadVaes() {
+  try { const v = await api('/sdapi/v1/sd-vae'); S.neo = false; return v; } catch (e) { if (e.status !== 404) throw e; }
+  const mods = await api('/sdapi/v1/sd-modules');
+  S.neo = true;
+  return mods.filter((m) => /[\\/]vae[\\/]/i.test(m.filename || ''));
+}
+/**
+ * Value for override_settings.sd_vae, per backend.
+ * reForge accepts a VAE name or 'Automatic'/'None'. Neo passes the value straight to
+ * load_torch_file(), so it needs the file PATH, and 'Automatic'/'None' must be omitted
+ * (undefined -> key dropped by JSON.stringify -> checkpoint's own VAE).
+ * @param {string} name  VAE option value (model_name, 'Automatic' or 'None')
+ * @returns {string|undefined}
+ */
+function vaeOverride(name) {
+  const v = resolveVae(name) || 'Automatic';
+  if (!S.neo) return v;
+  return S.vaes.find((x) => x.model_name === v)?.filename;
+}
+
 async function loadServer() {
   try {
     const [models, vaes, loras, samplers, schedulers, upscalers, latent, scripts, opts] = await Promise.all([
-      api('/sdapi/v1/sd-models'), api('/sdapi/v1/sd-vae'), api('/sdapi/v1/loras').catch(() => []),
+      api('/sdapi/v1/sd-models'), loadVaes(), api('/sdapi/v1/loras').catch(() => []),
       api('/sdapi/v1/samplers'), api('/sdapi/v1/schedulers').catch(() => []), api('/sdapi/v1/upscalers'),
       api('/sdapi/v1/latent-upscale-modes').catch(() => []), api('/sdapi/v1/scripts').catch(() => ({})), api('/sdapi/v1/options'),
     ]);
@@ -573,7 +602,7 @@ function commonPayload(st) {
     prompt: fullPrompt(st), negative_prompt: st.negative,
     steps: st.steps, cfg_scale: st.cfg, sampler_name: st.sampler, scheduler: st.scheduler,
     seed: st.seed >= 0 ? st.seed : -1, batch_size: 1, n_iter: st.count,
-    override_settings: { CLIP_stop_at_last_layers: st.clip, sd_vae: resolveVae(st.vae) || 'Automatic' }, save_images: true, send_images: true,
+    override_settings: { CLIP_stop_at_last_layers: st.clip, sd_vae: vaeOverride(st.vae) }, save_images: true, send_images: true,
   };
   if (st.subseedStrength > 0) Object.assign(p, { subseed: st.subseed >= 0 ? st.subseed : -1, subseed_strength: st.subseedStrength });
   if (st.adetailer && S.hasAD) p.alwayson_scripts = adArgs(false, st);
@@ -592,6 +621,10 @@ function img2imgPayload(st) {
 function txt2imgPayload(st) {
   const p = { ...commonPayload(st), width: st.width, height: st.height };
   if (st.hires) Object.assign(p, { enable_hr: true, hr_scale: st.hrScale, hr_upscaler: st.hrUpscaler || S.ultra, denoising_strength: st.hrDenoise, hr_second_pass_steps: st.hrSteps });
+  // Forge Neo bug: via API hr_additional_modules defaults to None and the hires pass crashes
+  // ("'NoneType' object is not iterable" in main_entry.modules_change). Ask for the same VAE/TE.
+  // Neo also defaults hr_cfg to 1.0 (hires pass ignores the negative prompt); reForge reuses cfg_scale.
+  if (st.hires && S.neo) Object.assign(p, { hr_additional_modules: ['Use same choices'], hr_cfg: st.cfg });
   return p;
 }
 
@@ -766,7 +799,7 @@ async function improve(r, mode) {
   if (!S.apiOk) { toast('Sin conexión con la API.', 'err'); return; }
   const src = await blobToDataURL(r.blob);
   const st = { ...DEFAULTS, ...(r.params || {}) };
-  const base = { prompt: fullPrompt(st), negative_prompt: st.negative, sampler_name: st.sampler, scheduler: st.scheduler, cfg_scale: st.cfg, init_images: [src], save_images: true, send_images: true, override_settings: { CLIP_stop_at_last_layers: st.clip, sd_vae: resolveVae(r.vae || st.vae) || S.st.vae } };
+  const base = { prompt: fullPrompt(st), negative_prompt: st.negative, sampler_name: st.sampler, scheduler: st.scheduler, cfg_scale: st.cfg, init_images: [src], save_images: true, send_images: true, override_settings: { CLIP_stop_at_last_layers: st.clip, sd_vae: vaeOverride(resolveVae(r.vae || st.vae) || S.st.vae) } };
   let job;
   if (mode === 'upscale') {
     job = { kind: 'upscale', title: `${r.w}×${r.h} → ${r.w * 2}×${r.h * 2} (${S.ultra})`, count: 1, ar: r.w / r.h, st, parent: r.id,
@@ -1256,7 +1289,7 @@ function bindGlobal() {
   $('#upload').onchange = (e) => { handleUpload(e.target.files[0]); e.target.value = ''; };
   $('#refresh-models').onclick = async () => {
     busy('Refrescando…');
-    try { await Promise.all([api('/sdapi/v1/refresh-checkpoints', {}), api('/sdapi/v1/refresh-vae', {}), api('/sdapi/v1/refresh-loras', {}).catch(() => {})]); } catch { /* ignore */ }
+    try { await Promise.all([api('/sdapi/v1/refresh-checkpoints', {}), api('/sdapi/v1/refresh-vae', {}).catch(() => {}),api('/sdapi/v1/refresh-loras', {}).catch(() => {})]); } catch { /* ignore */ }
     busy(''); S.coverBust = Date.now(); await loadServer(); toast('Listas actualizadas.', 'ok');
   };
   $('#lora-search-page').oninput = (e) => renderLoraGrid($('#lora-grid-page'), e.target.value);
