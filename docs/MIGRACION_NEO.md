@@ -200,7 +200,7 @@ SD Studio **detecta el backend solo** y funciona en ambos.
    - Los GGUF de Wan se movieron de `models/Stable-diffusion` a `D:\forge-neo\models\_video\` para que no salgan en el selector de checkpoints (elegirlos por error para imagen tumba el server). No se borraron.
    - Siguen en Neo, sin molestar (solo salen en el selector de VAE/TE): `models/VAE/wan_2.1_vae.safetensors` y `models/text_encoder/umt5_xxl_fp8_e4m3fn_scaled.safetensors` (~7 GB).
    - Verificado tras el cambio: selector muestra solo `Vidrohah-v1.2` y `WAI-Nsfw-Illustrious-17`; txt2img alternando ambos ✅ (~21 s cada uno, cambio de modelo ~3 s); `/` y `/studio/` responden 200.
-   - La pestaña Video de SD Studio (cambios sin commitear en `scripts/studio.py`, `static/*`) **no se subió**.
+   - La pestaña Video de SD Studio (Wan 2.2 I2V, commit `f200f2d`) **sí está en el repo desde 2026-11-17, como experimental**: en un equipo de 6 GB VRAM / 39 GB RAM con pagefile chico tumba Neo (ver §8). Usarla solo con más memoria comprometida disponible (pagefile grande en otro disco).
 5. **Repo viejo:** nota en README + archivar.
 6. Re-guardar presets que usan `DPM++ 2M SDE Heun`.
 
