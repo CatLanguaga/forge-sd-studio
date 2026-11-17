@@ -39,7 +39,7 @@ Equipo: RTX 4050 Laptop 6 GB VRAM · 39 GB RAM · driver NVIDIA 581.86 · Window
 ### `webui-user.bat`
 
 ```bat
-set COMMANDLINE_ARGS=--uv-local-cache --api --port 7861 --forge-ref-a1111-home "C:\Users\USER\Downloads\stable-diffusion-webui-reForge"
+set COMMANDLINE_ARGS=--uv-local-cache --api --port 7861 --forge-ref-a1111-home "C:\ruta\a\stable-diffusion-webui-reForge"
 ```
 
 - `--api`: obligatorio para SD Studio.
@@ -78,7 +78,7 @@ Arranca Neo con su `webui-user.bat` y abre `http://127.0.0.1:7861/studio/` cuand
 cd /d/forge-neo
 export VIRTUAL_ENV='D:\forge-neo\venv' PATH="/d/forge-neo/venv/Scripts:$PATH"
 ./venv/Scripts/python.exe launch.py --uv-local-cache --api --port 7861 \
-  --forge-ref-a1111-home "C:/Users/USER/Downloads/stable-diffusion-webui-reForge" > run.log 2>&1
+  --forge-ref-a1111-home "C:/ruta/a/stable-diffusion-webui-reForge" > run.log 2>&1
 ```
 
 Sin `VIRTUAL_ENV`, uv falla con `No virtual environment found`.
@@ -172,7 +172,7 @@ SD Studio **detecta el backend solo** y funciona en ambos.
 
 | Repo | Estado |
 |---|---|
-| `CatLanguaga/sd-studio` | **Activo.** Fuente de verdad de SD Studio. Clon en `D:\forge-neo\extensions\sd-studio`. |
+| `CatLanguaga/sd-studio` | **Activo, privado (2026-11-17).** Fuente de verdad de SD Studio + configuración y parches de Neo (`neo/`, ver §10). Clon en `D:\forge-neo\extensions\sd-studio`. |
 | `CatLanguaga/stable-diffusion-webui-reForge_UI` | Viejo (fork de reForge, commit `4cdc5dca`). **Pendiente:** nota en README apuntando a `sd-studio` y archivarlo desde la web. No borrar. |
 | Neo (`Haoming02/sd-webui-forge-classic`) | Clon limpio sin fork. Actualizar con `git pull` en `D:\forge-neo`. |
 
@@ -203,3 +203,40 @@ SD Studio **detecta el backend solo** y funciona en ambos.
    - La pestaña Video de SD Studio (cambios sin commitear en `scripts/studio.py`, `static/*`) **no se subió**.
 5. **Repo viejo:** nota en README + archivar.
 6. Re-guardar presets que usan `DPM++ 2M SDE Heun`.
+
+---
+
+## 10. Configuración y parches de Neo (`neo/`)
+
+Desde 2026-11-17 el repo también guarda lo necesario para replicar este setup de Neo. Neo sigue siendo un clon limpio del upstream; nada de esto se commitea en Neo.
+
+| Archivo | Contenido |
+|---|---|
+| `neo/webui-user.bat` | Args de este setup (`--uv-local-cache --api --port 7861`). `--forge-ref-a1111-home` va comentado con ruta de ejemplo. |
+| `neo/config.json` | Settings de la WebUI **sin** `sd_model_checkpoint`, `sd_checkpoint_hash` ni `forge_checkpoint_sd` (dependen de los modelos de cada uno). |
+| `neo/ui-config.json` | Defaults de la UI clásica, tal cual. |
+| `neo/patches/*.patch` | Cambios al código de Neo (vacío por ahora). |
+| `neo/install.ps1` | Copia los 3 archivos a la raíz de Neo (backup `.bak` si ya existía uno distinto) y aplica los parches. |
+
+### Aplicar
+
+```powershell
+powershell -ExecutionPolicy Bypass -File extensions\sd-studio\neo\install.ps1
+```
+
+Flags: `-SkipConfig`, `-SkipPatches`. Re-ejecutar es seguro: salta archivos iguales y parches ya aplicados.
+
+### Agregar una modificación a Neo
+
+1. Editar el código en `D:\forge-neo`.
+2. Exportar el cambio como parche (numerado para fijar el orden):
+   ```powershell
+   git -C D:\forge-neo diff -- <archivos> > extensions\sd-studio\neo\patches\001-descripcion.patch
+   ```
+3. Commit + push en sd-studio.
+
+Tras un `git pull` de Neo: re-ejecutar `install.ps1`. Si un parche ya no aplica limpio, el script se detiene y nombra cuál: rehacerlo sobre la versión nueva.
+
+### Actualizar configs
+
+Si cambian `config.json` / `ui-config.json` / `webui-user.bat` en Neo y se quieren compartir, copiarlos a `neo/` a mano (quitando las claves de checkpoint y rutas personales).
