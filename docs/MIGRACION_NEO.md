@@ -172,9 +172,9 @@ SD Studio **detecta el backend solo** y funciona en ambos.
 
 | Repo | Estado |
 |---|---|
-| `CatLanguaga/sd-studio` | **Activo, privado (2026-11-17).** Fuente de verdad de SD Studio + configuración y parches de Neo (`neo/`, ver §10). Clon en `D:\forge-neo\extensions\sd-studio`. |
+| `CatLanguaga/sd-studio` | **Activo, privado.** Desde 2026-11-17 es **Forge Neo completo** + SD Studio (`extensions/sd-studio`) + configuración (ver §10). Clon de trabajo: `D:\forge-neo`. |
 | `CatLanguaga/stable-diffusion-webui-reForge_UI` | Viejo (fork de reForge, commit `4cdc5dca`). **Pendiente:** nota en README apuntando a `sd-studio` y archivarlo desde la web. No borrar. |
-| Neo (`Haoming02/sd-webui-forge-classic`) | Clon limpio sin fork. Actualizar con `git pull` en `D:\forge-neo`. |
+| Neo (`Haoming02/sd-webui-forge-classic`) | Remoto `upstream` de `D:\forge-neo`. Actualizar con `git fetch upstream` + `git merge upstream/neo` (ver §10). |
 
 - `presets.json`, `lora_names.json`, `server.log`, `relaunch_job.json`, `*.bak` **no se suben** (`.gitignore`). Se copiaron a mano a la carpeta de Neo para conservar configs y nombres de LoRA.
 - La copia de SD Studio dentro de reForge tiene los mismos cambios **sin commitear** (a propósito; la buena es la de Neo).
@@ -206,37 +206,36 @@ SD Studio **detecta el backend solo** y funciona en ambos.
 
 ---
 
-## 10. Configuración y parches de Neo (`neo/`)
+## 10. Repo completo (Neo + SD Studio + configuración)
 
-Desde 2026-11-17 el repo también guarda lo necesario para replicar este setup de Neo. Neo sigue siendo un clon limpio del upstream; nada de esto se commitea en Neo.
+Desde 2026-11-17 `CatLanguaga/sd-studio` contiene **todo el árbol de Forge Neo** con los cambios propios, no solo la extensión.
 
-| Archivo | Contenido |
+| Qué | Dónde |
 |---|---|
-| `neo/webui-user.bat` | Args de este setup (`--uv-local-cache --api --port 7861`). `--forge-ref-a1111-home` va comentado con ruta de ejemplo. |
-| `neo/config.json` | Settings de la WebUI **sin** `sd_model_checkpoint`, `sd_checkpoint_hash` ni `forge_checkpoint_sd` (dependen de los modelos de cada uno). |
-| `neo/ui-config.json` | Defaults de la UI clásica, tal cual. |
-| `neo/patches/*.patch` | Cambios al código de Neo (vacío por ahora). |
-| `neo/install.ps1` | Copia los 3 archivos a la raíz de Neo (backup `.bak` si ya existía uno distinto) y aplica los parches. |
+| Código de Forge Neo (AGPL-3.0, `LICENSE` original) | raíz del repo |
+| SD Studio | `extensions/sd-studio/` (importado con `git subtree`, conserva su historial) |
+| Configuración | `webui-user.bat`, `config.json`, `ui-config.json` en la raíz (antes ignorados por Neo) |
+| README de Neo original | `README.forge-neo.md` |
 
-### Aplicar
+Remotos en `D:orge-neo`:
+
+| Remoto | URL | Uso |
+|---|---|---|
+| `origin` | `https://github.com/CatLanguaga/sd-studio` | push/pull propio (rama `main`) |
+| `upstream` | `https://github.com/Haoming02/sd-webui-forge-classic` | actualizaciones de Neo (rama `neo`) |
+
+`.gitignore` de Neo cambiado: `/extensions/*` + `!/extensions/sd-studio/` (otras extensiones, como ADetailer, no se suben); se dejaron de ignorar `config.json`, `ui-config.json`, `webui-user.bat`; se ignoran `/*.log`. Siguen fuera: `venv/`, `models/`, `output/`, `presets.json`, `lora_names.json`.
+
+### Modificar Neo
+
+Editar el código directamente y commitear. Ya no hay parches ni `install.ps1` (la carpeta `neo/` se eliminó).
+
+### Actualizar Neo desde upstream
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File extensions\sd-studio\neo\install.ps1
+git fetch upstream
+git merge upstream/neo
+git push
 ```
 
-Flags: `-SkipConfig`, `-SkipPatches`. Re-ejecutar es seguro: salta archivos iguales y parches ya aplicados.
-
-### Agregar una modificación a Neo
-
-1. Editar el código en `D:\forge-neo`.
-2. Exportar el cambio como parche (numerado para fijar el orden):
-   ```powershell
-   git -C D:\forge-neo diff -- <archivos> > extensions\sd-studio\neo\patches\001-descripcion.patch
-   ```
-3. Commit + push en sd-studio.
-
-Tras un `git pull` de Neo: re-ejecutar `install.ps1`. Si un parche ya no aplica limpio, el script se detiene y nombra cuál: rehacerlo sobre la versión nueva.
-
-### Actualizar configs
-
-Si cambian `config.json` / `ui-config.json` / `webui-user.bat` en Neo y se quieren compartir, copiarlos a `neo/` a mano (quitando las claves de checkpoint y rutas personales).
+Conflictos esperables: en archivos que se hayan modificado, en `.gitignore`, y en `README.md` si upstream lo cambia (el de Neo vive en `README.forge-neo.md`: llevar ahí sus cambios y conservar el propio).
