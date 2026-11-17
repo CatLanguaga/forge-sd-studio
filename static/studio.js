@@ -129,6 +129,7 @@ const DEFAULTS = {
   hires: true, hrScale: 1.5, hrDenoise: 0.35, hrSteps: 14, hrUpscaler: '', adetailer: false, adDenoise: 0.4, adConfidence: 0.3,
   subseed: -1, subseedStrength: 0, loras: [], vae: 'Automatic',
   baseDenoise: 0.45, baseMode: 'edit', baseSize: 'image', baseFit: 1,
+  poseWeight: 0.9, ipaOn: true, ipaWeight: 0.7, // Pose de referencia (ControlNet OpenPose / IP-Adapter)
   ...VID_DEFAULTS(),
 };
 /**
@@ -160,6 +161,8 @@ const S = {
   queue: [], running: null, lastRecord: null, coverBust: Date.now(),
   previews: null, // {checkpoint:Set, lora:Set} of names with a cover; null = unknown -> always try
   base: null, // { dataURL, blob, w, h, src, info } - session only (too heavy for localStorage)
+  pose: null, // pose reference: { dataURL, blob, w, h, src, url, map } - session only; map = detected skeleton
+  hasCN: false, cnPose: '', cnIPA: '', // ControlNet extension present + OpenPose / IP-Adapter model names
   pngInfo: null,
   allModels: [], allLoras: [], // unfiltered server lists (models/loras above hide the video ones)
   vidBase: null, // start image of the Video view: { blob, dataURL, w, h, src, url }
@@ -202,13 +205,17 @@ function syncUI() {
   $$('#aspect-chips .chip').forEach((b) => b.classList.toggle('active', b.dataset.aspect === st.aspect));
   $('#custom-size').hidden = st.aspect !== 'custom';
   $('#cw').value = st.width; $('#ch').value = st.height;
-  if (S.base) {
+  const i2i = usesImg2img(st), pr = poseRoute(st);
+  if (i2i) {
     const [w, h] = baseSize(st);
     $('#size-label').textContent = `${w} × ${h}` + (st.baseSize === 'image' ? ' (de la imagen)' : '');
+  } else if (pr !== 'none') {
+    const [w, h] = poseSize();
+    $('#size-label').textContent = `${w} × ${h} (de la pose)` + (st.hires ? ` → ${r8(w * st.hrScale)} × ${r8(h * st.hrScale)}` : '');
   } else {
     $('#size-label').textContent = `${st.width} × ${st.height}` + (st.hires ? ` → ${r8(st.width * st.hrScale)} × ${r8(st.height * st.hrScale)}` : '');
   }
-  $('#aspect-block').classList.toggle('dim', !!S.base && st.baseSize === 'image');
+  $('#aspect-block').classList.toggle('dim', (i2i && st.baseSize === 'image') || (!i2i && pr !== 'none'));
   $$('#count-chips .chip').forEach((b) => b.classList.toggle('active', +b.dataset.count === st.count));
   $$('#quality-seg button').forEach((b) => b.classList.toggle('active', b.dataset.q === st.quality));
   $('#seed').value = st.seed >= 0 ? st.seed : '';
@@ -217,20 +224,21 @@ function syncUI() {
   setRange('hr-scale', st.hrScale); setRange('hr-denoise', st.hrDenoise); setRange('hr-steps', st.hrSteps);
   setRange('ad-denoise', st.adDenoise); setRange('ad-confidence', st.adConfidence);
   setRange('subseed-strength', st.subseedStrength); setRange('base-denoise', st.baseDenoise);
+  setRange('pose-weight', st.poseWeight); setRange('ipa-weight', st.ipaWeight);
   $('#subseed').value = st.subseed >= 0 ? st.subseed : '';
   // Mejoras (main panel): Face fix / Enhance Details (HiRes) / VAE Model
   const ff = $('#face-fix'), eh = $('#enhance-hires');
   ff.checked = st.adetailer && S.hasAD; ff.disabled = !S.hasAD;
   $('#face-fix-row').classList.toggle('disabled', !S.hasAD);
   $('#face-fix-hint').textContent = S.hasAD ? 're-dibuja caras y manos (ADetailer)' : 'ADetailer no instalado';
-  eh.checked = st.hires && !S.base; eh.disabled = !!S.base;
-  $('#enhance-hires-row').classList.toggle('disabled', !!S.base);
-  $('#enhance-hires-hint').textContent = S.base ? 'no aplica con imagen base (img2img)' : 'genera más grande y re-detalla';
+  eh.checked = st.hires && !i2i; eh.disabled = i2i;
+  $('#enhance-hires-row').classList.toggle('disabled', i2i);
+  $('#enhance-hires-hint').textContent = i2i ? 'no aplica con imagen base (img2img)' : 'genera más grande y re-detalla';
   setSel('#vae-select', st.vae);
   $('#hires-fields').hidden = !st.hires; $('#ad-fields').hidden = !st.adetailer;
   $('#hires-off-note').hidden = st.hires; $('#ad-off-note').hidden = st.adetailer;
   $('#ad-wrap').hidden = !S.hasAD;
-  renderBase(); renderSeedLast();
+  renderBase(); renderPose(); renderSeedLast();
   renderLoraChips();
   setStatus();
 }
@@ -299,6 +307,7 @@ function bindInputs() {
   num('steps', 'steps', true); num('cfg', 'cfg'); num('clip', 'clip'); num('hr-scale', 'hrScale'); num('hr-denoise', 'hrDenoise');
   num('hr-steps', 'hrSteps'); num('ad-denoise', 'adDenoise'); num('ad-confidence', 'adConfidence');
   num('subseed-strength', 'subseedStrength'); num('base-denoise', 'baseDenoise');
+  num('pose-weight', 'poseWeight'); num('ipa-weight', 'ipaWeight');
   $('#subseed').addEventListener('change', (e) => { const v = parseInt(e.target.value, 10); S.st.subseed = Number.isFinite(v) && v >= 0 ? v : -1; persist(); });
   $('#subseed-random').onclick = () => { S.st.subseed = -1; syncUI(); persist(); };
   $('#adv-reset').onclick = (e) => {
@@ -309,7 +318,7 @@ function bindInputs() {
     toast('Avanzado restablecido.');
   };
   $('#seed-last').onclick = () => { if (S.lastRecord?.seed >= 0) { S.st.seed = S.lastRecord.seed; syncUI(); persist(); } };
-  bindBase();
+  bindBase(); bindPose();
   $('#sampler').onchange = (e) => { S.st.sampler = e.target.value; persist(); };
   $('#scheduler').onchange = (e) => { S.st.scheduler = e.target.value; persist(); };
   $('#hr-upscaler').onchange = (e) => { S.st.hrUpscaler = e.target.value; persist(); };
@@ -370,6 +379,7 @@ async function loadServer() {
     const imgLoras = loras.filter((l) => !isVideoLora(l.name));
     Object.assign(S, { models: imgModels, allModels: models, vaes, loras: imgLoras, allLoras: loras, loraNames, samplers, schedulers, upscalers, apiOk: true });
     S.hasAD = [...(scripts.txt2img || [])].some((n) => /adetailer/i.test(n));
+    await loadControlNet(scripts);
     // After a video job the server stays on the Wan checkpoint. The image side keeps working with the
     // last image model the user picked (re-loaded by ensureImageModel() before the next image job).
     const srv = opts.sd_model_checkpoint || '';
@@ -410,7 +420,7 @@ function fillSelect(sel, values, labels) {
 function setStatus() {
   const q = S.queue.length + (S.running ? 1 : 0);
   $('#status').innerHTML = `<span><i class="dot ${S.apiOk ? '' : 'off'}"></i>${S.apiOk ? 'Conectado' : 'Sin conexión'}</span>` + (q ? `<span>${q} en proceso</span>` : '');
-  const verb = S.base ? 'Transformar' : 'Generar';
+  const verb = usesImg2img(S.st) ? 'Transformar' : 'Generar';
   const queued = `Agregar a la cola${S.queue.length ? ` (${S.queue.length})` : ''}`;
   $('#generate-label').textContent = S.running ? queued : (S.st.count > 1 ? `${verb} ${S.st.count}` : verb);
   $('#vid-generate-label').textContent = S.running ? queued : 'Animar';
@@ -668,12 +678,63 @@ function baseSize(st) {
   const k = Math.sqrt((1024 * 1024) / (S.base.w * S.base.h));
   return [r8(S.base.w * k), r8(S.base.h * k)];
 }
-function img2imgPayload(st) {
-  const [w, h] = baseSize(st);
-  return { ...commonPayload(st), init_images: [S.base.dataURL], denoising_strength: st.baseDenoise, width: w, height: h, resize_mode: +st.baseFit || 1 };
+/**
+ * How the "Pose de referencia" block changes the job.
+ * - 'none'   : no pose image (or no OpenPose model) -> plain txt2img / img2img as before.
+ * - 'txt2img': pose only -> txt2img + OpenPose unit; character comes from prompt/LoRAs.
+ * - 'char'   : base + pose + "Mantener personaje" -> txt2img + OpenPose(pose) + IP-Adapter(base):
+ *              draws the base's character from scratch in the new pose (img2img would keep the old layout).
+ * - 'img2img': base + pose without IP-Adapter -> img2img of the base guided by OpenPose.
+ * @returns {'none'|'txt2img'|'char'|'img2img'}
+ */
+function poseRoute(st = S.st) {
+  if (!S.pose || !S.cnPose) return 'none';
+  if (!S.base) return 'txt2img';
+  return st.ipaOn && S.cnIPA ? 'char' : 'img2img';
 }
-function txt2imgPayload(st) {
+/** True when the job goes to /img2img (base image set and not replaced by the IP-Adapter route). */
+function usesImg2img(st = S.st) { return !!S.base && poseRoute(st) !== 'char'; }
+/** txt2img size for pose routes: pose image aspect at ~1 MP (SDXL native), multiple of 8. */
+function poseSize() {
+  const k = Math.sqrt((1024 * 1024) / (S.pose.w * S.pose.h));
+  return [r8(S.pose.w * k), r8(S.pose.h * k)];
+}
+/**
+ * ControlNet units for alwayson_scripts.ControlNet.args (parsed server-side by
+ * ControlNetUnit.from_dict; base64 data URLs are decoded there).
+ * @param {object} st  settings snapshot
+ * @param {string} route  poseRoute() result
+ * @returns {object[]} units; empty when the route is 'none'
+ */
+function cnUnits(st, route) {
+  if (route === 'none') return [];
+  // save_detected_map:false keeps the skeleton out of the response images (collectTxt2img counts on that).
+  const units = [{
+    enabled: true, module: 'dw_openpose_full', model: S.cnPose, image: S.pose.dataURL, weight: st.poseWeight,
+    resize_mode: 'Crop and Resize', pixel_perfect: true, control_mode: 'Balanced', save_detected_map: false,
+  }];
+  if (route === 'char') units.push({
+    enabled: true, module: 'CLIP-ViT-H (IPAdapter)', model: S.cnIPA, image: S.base.dataURL, weight: st.ipaWeight,
+    resize_mode: 'Crop and Resize', control_mode: 'Balanced', save_detected_map: false,
+  });
+  return units;
+}
+/** Add ControlNet units to a payload without dropping other always-on scripts (ADetailer). */
+function withControlNet(p, st, route) {
+  const units = cnUnits(st, route);
+  if (units.length) p.alwayson_scripts = { ...(p.alwayson_scripts || {}), ControlNet: { args: units } };
+  return p;
+}
+/** @param {string} [route]  poseRoute() taken when the job was queued ('none' = no ControlNet) */
+function img2imgPayload(st, route = 'none') {
+  const [w, h] = baseSize(st);
+  const p = { ...commonPayload(st), init_images: [S.base.dataURL], denoising_strength: st.baseDenoise, width: w, height: h, resize_mode: +st.baseFit || 1 };
+  return withControlNet(p, st, route);
+}
+/** @param {string} [route]  poseRoute() taken when the job was queued ('none' = no ControlNet) */
+function txt2imgPayload(st, route = 'none') {
   const p = { ...commonPayload(st), width: st.width, height: st.height };
+  withControlNet(p, st, route);
   if (st.hires) Object.assign(p, { enable_hr: true, hr_scale: st.hrScale, hr_upscaler: st.hrUpscaler || S.ultra, denoising_strength: st.hrDenoise, hr_second_pass_steps: st.hrSteps });
   // Forge Neo bug: via API hr_additional_modules defaults to None and the hires pass crashes
   // ("'NoneType' object is not iterable" in main_entry.modules_change). Ask for the same VAE/TE.
@@ -684,11 +745,21 @@ function txt2imgPayload(st) {
 
 function generate() {
   if (!S.apiOk) { toast('Sin conexión con la API de reForge.', 'err'); return; }
-  if (!S.st.prompt.trim() && !S.base) { toast('Escribe un prompt primero.', 'err'); $('#prompt').focus(); return; }
+  if (!S.st.prompt.trim() && !S.base && !S.pose) { toast('Escribe un prompt primero.', 'err'); $('#prompt').focus(); return; }
+  if (S.pose && !S.cnPose) { toast('Falta el modelo OpenPose de ControlNet: ejecuta descargar_pose.bat y reinicia.', 'err'); return; }
   const st = JSON.parse(JSON.stringify(S.st));
-  if (S.base) {
-    const [w, h] = baseSize(st); const payload = img2imgPayload(st);
-    enqueue({ kind: 'img2img', title: st.prompt || 'Imagen base', count: st.count, ar: w / h, st: { ...st, width: w, height: h }, exec: () => api('/sdapi/v1/img2img', payload) });
+  const route = poseRoute(st);
+  if (usesImg2img(st)) {
+    const [w, h] = baseSize(st); const payload = img2imgPayload(st, route);
+    const title = (route !== 'none' ? '[pose] ' : '') + (st.prompt || 'Imagen base');
+    enqueue({ kind: 'img2img', title, count: st.count, ar: w / h, st: { ...st, width: w, height: h, pose: route !== 'none' }, payload, exec: () => api('/sdapi/v1/img2img', payload) });
+    return;
+  }
+  if (route !== 'none') {
+    // Payload is built now: S.pose / S.base may change while the job waits in the queue.
+    [st.width, st.height] = poseSize(); const payload = txt2imgPayload(st, route);
+    const title = (route === 'char' ? '[personaje+pose] ' : '[pose] ') + (st.prompt || 'Pose de referencia');
+    enqueue({ kind: 'txt2img', title, count: st.count, ar: st.width / st.height, st: { ...st, pose: true }, payload, exec: () => api('/sdapi/v1/txt2img', payload) });
     return;
   }
   enqueue({
@@ -796,7 +867,12 @@ function updateTaskActions(job) {
   } else if (job.state === 'done') {
     if (job.records.length > 1) btn('Comparar', 'grid', () => openCompare(job.records));
     if (job.kind === 'img2img' || job.kind === 'video') btn('Otra vez', 'redo', () => enqueue({ ...job, card: null, records: null }), 'Repetir (seed nueva si era aleatoria)');
-    if (job.kind === 'txt2img') btn('Otra vez', 'redo', () => { const st = { ...job.st, seed: -1 }; enqueue({ ...job, st, card: null, records: null, exec: () => api('/sdapi/v1/txt2img', txt2imgPayload(st)) }); }, 'Mismos ajustes, seeds nuevas');
+    if (job.kind === 'txt2img') btn('Otra vez', 'redo', () => {
+      const st = { ...job.st, seed: -1 };
+      // Pose jobs reuse their queued payload (pose/base images may have changed since) with a new seed.
+      const exec = job.payload ? () => api('/sdapi/v1/txt2img', { ...job.payload, seed: -1 }) : () => api('/sdapi/v1/txt2img', txt2imgPayload(st));
+      enqueue({ ...job, st, card: null, records: null, exec });
+    }, 'Mismos ajustes, seeds nuevas');
   } else if (job.state === 'error' || job.state === 'cancelled') {
     btn('Quitar', 'x', () => job.card.remove());
   }
@@ -1516,6 +1592,89 @@ function bindBase() {
   $$('#base-size .chip').forEach((c) => c.onclick = () => { S.st.baseSize = c.dataset.v; syncUI(); persist(); });
   $$('#base-fit .chip').forEach((c) => c.onclick = () => { S.st.baseFit = +c.dataset.v; syncUI(); persist(); });
 }
+
+/* ======================================================================= pose reference (ControlNet) */
+/**
+ * Detect the built-in ControlNet extension and pick the models Studio uses.
+ * OpenPose model: first name containing "openpose"; IP-Adapter: first containing "ip-adapter"
+ * and "sdxl" (SD1.5 adapters break on SDXL checkpoints). Missing ones leave '' (block shows why).
+ * @param {object} scripts  /sdapi/v1/scripts response ({txt2img: [...], img2img: [...]})
+ */
+async function loadControlNet(scripts) {
+  S.hasCN = [...(scripts.txt2img || [])].some((n) => /^controlnet$/i.test(n));
+  S.cnPose = ''; S.cnIPA = '';
+  if (!S.hasCN) return;
+  // update=true: rescan the folders, so "Refrescar" picks up models downloaded while running
+  const list = (await api('/controlnet/model_list?update=true').catch(() => ({}))).model_list || [];
+  S.cnPose = list.find((m) => /openpose/i.test(m)) || '';
+  S.cnIPA = list.find((m) => /ip-?adapter/i.test(m) && /sdxl/i.test(m)) || '';
+}
+async function setPose(blob, src) {
+  const [dataURL, size] = await Promise.all([blobToDataURL(blob), imgSize(blob)]);
+  if (!size.w) { toast('No se pudo leer la imagen.', 'err'); return; }
+  if (S.pose?.url) URL.revokeObjectURL(S.pose.url);
+  S.pose = { blob, dataURL, w: size.w, h: size.h, src, url: URL.createObjectURL(blob), map: null, mapErr: '' };
+  closeLightbox(); $('#picker').hidden = true;
+  showView('generate'); syncUI(); setStatus();
+  $('#pose-block').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  detectPose(S.pose);
+}
+/**
+ * Preview of the skeleton DWPose extracts (same preprocessor the job uses), so the user sees
+ * whether a pose was found before generating. The first call downloads the DWPose ONNX models.
+ * @param {object} pose  S.pose entry; ignored if replaced meanwhile
+ */
+async function detectPose(pose) {
+  try {
+    const r = await api('/controlnet/detect', { controlnet_module: 'dw_openpose_full', controlnet_input_images: [pose.dataURL], controlnet_processor_res: 512 });
+    pose.map = r.images?.[0] ? toDataURL(r.images[0]) : null;
+    const people = r.poses?.[0]?.people?.length ?? null;
+    if (people === 0) pose.mapErr = 'no se detectó a nadie';
+  } catch (e) { pose.mapErr = 'no se pudo detectar'; }
+  if (S.pose === pose) renderPose();
+}
+function clearPose() { if (S.pose?.url) URL.revokeObjectURL(S.pose.url); S.pose = null; syncUI(); setStatus(); }
+function renderPose() {
+  const p = S.pose, st = S.st, ok = S.hasCN && !!S.cnPose;
+  const miss = $('#pose-missing');
+  miss.hidden = ok || !S.apiOk;
+  miss.textContent = !S.hasCN ? 'ControlNet no está activo en el servidor.' : 'Falta el modelo OpenPose: ejecuta descargar_pose.bat y reinicia el servidor.';
+  $('#pose-block').classList.toggle('disabled', !ok && S.apiOk);
+  $('#pose-drop').hidden = !!p; $('#pose-pick').hidden = !!p; $('#pose-set').hidden = !p;
+  if (!p) return;
+  if ($('#pose-img').getAttribute('src') !== p.url) $('#pose-img').src = p.url;
+  const mi = $('#pose-map-img');
+  mi.hidden = !p.map; if (p.map && mi.getAttribute('src') !== p.map) mi.src = p.map;
+  $('#pose-map-msg').hidden = !!p.map; $('#pose-map-msg').textContent = p.mapErr || 'detectando pose…';
+  if (p.map && p.mapErr) { mi.hidden = true; $('#pose-map-msg').hidden = false; }
+  $('#pose-dims').textContent = `${p.w} × ${p.h}`;
+  $('#pose-src').textContent = p.src;
+  // IP-Adapter only makes sense with a base image (it is the character source).
+  $('#ipa-wrap').hidden = !S.base;
+  const ipa = $('#ipa-on'); ipa.checked = st.ipaOn && !!S.cnIPA; ipa.disabled = !S.cnIPA;
+  $('#ipa-row').classList.toggle('disabled', !S.cnIPA);
+  $('#ipa-hint').textContent = S.cnIPA ? 'IP-Adapter: genera de cero con el personaje de la base en esta pose' : 'falta modelo IP-Adapter SDXL (descargar_pose.bat)';
+  $('#ipa-fields').hidden = !ipa.checked;
+  const route = poseRoute(st);
+  $('#pose-route').textContent = {
+    txt2img: 'Genera desde cero con tu prompt, copiando esta pose.',
+    char: 'Genera desde cero: personaje de la imagen base + esta pose. Describe al personaje en el prompt para ayudar.',
+    img2img: 'Transforma la imagen base guiada por esta pose. Usa "Cambiar pose" o sube "Cuánto cambiar" para que la pose cambie.',
+    none: '',
+  }[route];
+}
+function bindPose() {
+  const drop = $('#pose-drop'), file = $('#pose-file');
+  drop.onclick = () => file.click();
+  drop.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); file.click(); } };
+  file.onchange = (e) => { const f = e.target.files[0]; if (f) setPose(f, 'Subida: ' + f.name); e.target.value = ''; };
+  ['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, () => drop.classList.add('over')));
+  drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+  $('#pose-pick').onclick = () => openPicker('history', (b) => setPose(b, 'De mis creaciones'));
+  $('#pose-change').onclick = () => file.click();
+  $('#pose-clear').onclick = clearPose;
+  $('#ipa-on').onchange = (e) => { S.st.ipaOn = e.target.checked; syncUI(); persist(); };
+}
 function renderSeedLast() {
   const b = $('#seed-last'); const sd = S.lastRecord?.seed;
   b.hidden = !(sd >= 0); if (sd >= 0) { b.textContent = `Última: ${sd} ↺`; b.title = 'Usar la seed de la última imagen'; }
@@ -1596,7 +1755,7 @@ function bindGlobal() {
     const f = e.dataTransfer.files[0]; if (!f || !f.type.startsWith('image/')) return;
     const v = ($('.view.active')?.id || '').slice(5);
     if (v === 'pnginfo') showPngInfo(f);
-    else if (v === 'generate') setBase(f, 'Subida: ' + f.name);
+    else if (v === 'generate') (e.target.closest?.('#pose-block') ? setPose : setBase)(f, 'Subida: ' + f.name);
     else if (v === 'video') setVidBase(f, 'Subida: ' + f.name);
     else { showView('gallery'); handleUpload(f); }
   });

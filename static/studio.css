@@ -325,6 +325,11 @@ select:hover, .field .num:hover { border-color: var(--line-2); }
 .ghost-btn.sm { padding: 5px 10px; font-size: 12px; }
 .ghost-btn.danger:hover { border-color: var(--danger); color: var(--danger); }
 .base-set .field { margin-top: 0; }
+/* Pose de referencia: detected OpenPose skeleton next to the source image */
+.pose-map { width: 96px; height: 96px; flex: none; border-radius: var(--r-sm); border: 1px solid var(--line); background: #000; display: grid; place-items: center; overflow: hidden; }
+.pose-map span { font-size: 11px; color: var(--faint); text-align: center; padding: 4px; }
+.pose-map img { width: 100%; height: 100%; object-fit: contain; }
+#pose-block.disabled #pose-body { opacity: .5; pointer-events: none; }
 .base-opts { display: grid; gap: 10px; }
 .mini-label { display: block; font-size: 11.5px; color: var(--faint); margin-bottom: 5px; }
 .tip { margin: 0; font-size: 12.5px; color: #ddd6fe; background: var(--accent-soft); border: 1px solid rgba(139, 92, 246, .35); border-radius: var(--r-sm); padding: 9px 11px; }
