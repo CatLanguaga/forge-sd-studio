@@ -13,7 +13,12 @@ Registers on app start:
   POST /studio/api/lora-names           -> set/clear a LoRA's display name (file is NOT renamed)
   POST /studio/api/switch-checkpoint    -> reForge: save checkpoint to config and restart the server with it
                                            (hot-swapping SDXL models leaks RAM and segfaults; see relaunch.py)
-                                           Forge Neo: switch in place (lazy load on next generation, no restart)
+                                           Forge Neo: switch in place (lazy load on next generation, no restart);
+                                           optional `modules` = VAE/text-encoder files (Neo)
+  GET  /studio/api/server-model         -> checkpoint + VAE/TE modules the server will use next
+  GET  /studio/api/video-models         -> Wan 2.2 I2V files detected (high/low checkpoints, umt5, VAE, LoRA)
+  GET  /studio/api/video/latest?after=  -> newest video Neo saved after `after` (epoch s); the API
+                                           itself never returns the video path
 
 Works on reForge and on Forge Neo (detected at runtime; see _neo_main_entry and studio.js loadVaes).
 
@@ -29,6 +34,7 @@ import sys
 import threading
 import time
 import uuid
+from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse
@@ -196,6 +202,12 @@ class LoraNameBody(BaseModel):
 
 class SwitchBody(BaseModel):
     title: str  # checkpoint title as listed by /sdapi/v1/sd-models
+    # Forge Neo only: VAE / text-encoder files (names or paths) to load with the checkpoint.
+    # None = leave the current selection alone; [] = none (SDXL uses its own VAE / per-request override).
+    modules: list[str] | None = None
+    # True for video (Wan) switches: do not write the checkpoint/modules into the classic UI's
+    # per-preset memory (forge_checkpoint_<preset>), so the image preset keeps its SDXL model.
+    video: bool = False
 
 
 class PreviewBody(BaseModel):
@@ -208,6 +220,87 @@ class PresetBody(BaseModel):
     name: str
     settings: dict
     thumb: str | None = None  # small base64 jpeg
+
+
+# ---------------------------------------------------------------- video (Wan 2.2 I2V, Forge Neo only)
+
+VIDEO_EXTS = (".mp4", ".mkv", ".webm")
+
+
+def _neo_module_list(neo) -> dict:
+    """
+    Neo's VAE / text-encoder files as {filename: full path} (main_entry.module_list).
+    The list is filled when the classic UI is built; refresh it if it is still empty.
+    """
+    if not getattr(neo, "module_list", None):
+        try:
+            neo.refresh_models()
+        except Exception:
+            pass
+    return dict(getattr(neo, "module_list", {}) or {})
+
+
+def _video_models() -> dict:
+    """
+    Auto-detect the files needed for Wan 2.2 image-to-video. Detection is by file name only:
+      high / low : I2V checkpoints whose name has "i2v" and "high" / "low" (GGUF preferred)
+      te         : UMT5-XXL text encoder (name contains "umt5")
+      vae        : Wan 2.1 VAE (name contains "wan" and "vae"; the 2.2 VAE is for the 5B model, unsupported)
+      lora       : lightx2v / Lightning I2V high-noise LoRA (for the high+low pair, not used now)
+      lora_low   : its low-noise twin, used with the low-noise checkpoint (single-model mode)
+    Returns {"ok": bool, "missing": [...], "high", "low", "te", "vae", "lora", "lora_low"}; values are
+    checkpoint titles, module file names and LoRA names (None when not found).
+    """
+    neo = _neo_main_entry()
+
+    def pick(cands):
+        cands = sorted(cands, key=lambda s: (".gguf" not in s.lower(), s.lower()))
+        return cands[0] if cands else None
+
+    titles = [i.title for i in sd_models.checkpoints_list.values()]
+    i2v = [t for t in titles if "i2v" in t.lower()]
+    high = pick([t for t in i2v if "high" in t.lower()])
+    low = pick([t for t in i2v if "low" in t.lower()])
+
+    mods = list(_neo_module_list(neo).keys()) if neo else []
+    te = pick([m for m in mods if "umt5" in m.lower()])
+    vae = pick([m for m in mods if "wan" in m.lower() and "vae" in m.lower() and "2.2" not in m and "2_2" not in m])
+
+    loras = list(_lora_files().keys())
+    fast = [n for n in loras if "i2v" in n.lower() and any(k in n.lower() for k in ("lightx2v", "lightning"))]
+    lora = pick([n for n in fast if "high_noise" in n.lower() or "high-noise" in n.lower()])
+    lora_low = pick([n for n in fast if "low_noise" in n.lower() or "low-noise" in n.lower()])
+
+    found = {"high": high, "low": low, "te": te, "vae": vae, "lora": lora, "lora_low": lora_low}
+    # Single-model mode: only the LOW-noise checkpoint is used. The official high+low pair needs
+    # ~26-30 GB of RAM in Neo (both GGUFs + umt5 resident during the Refiner swap) and crashed on
+    # this machine; `high` is still reported in case that mode is enabled later.
+    required = ["low", "te", "vae"]
+    missing = [k for k in required if not found[k]]
+    if neo is None:
+        missing.insert(0, "forge-neo")
+    return {"ok": not missing, "missing": missing, **found}
+
+
+def _video_dir() -> str:
+    """Folder Neo writes videos to (same rule as modules/images.py save_video)."""
+    folder = getattr(shared.opts, "outdir_samples", "") or getattr(shared.opts, "outdir_videos", "") or "outputs/videos"
+    return os.path.abspath(folder)
+
+
+def _latest_video(after: float):
+    """Newest video file in _video_dir() modified at or after `after` (epoch seconds), or None."""
+    folder = _video_dir()
+    if not os.path.isdir(folder):
+        return None
+    best, best_t = None, after
+    with os.scandir(folder) as it:
+        for e in it:
+            if e.is_file() and e.name.lower().endswith(VIDEO_EXTS):
+                t = e.stat().st_mtime
+                if t >= best_t:
+                    best, best_t = e.path, t
+    return best
 
 
 # ---------------------------------------------------------------- routes
@@ -312,18 +405,52 @@ def on_app_started(_demo, app: FastAPI):
         info = sd_models.get_closet_checkpoint_match(body.title)
         if info is None:
             raise HTTPException(404, "checkpoint not found")
-        if shared.opts.sd_model_checkpoint == info.title:
-            return {"restart": False, "title": info.title}
         neo = _neo_main_entry()
         if neo is not None:
             # Forge Neo: no restart. The swap (old model unloaded first) happens lazily on the next
             # generation, so that first generation also pays the load time.
-            # preset is passed so the classic UI shows/keeps the same checkpoint.
-            neo.checkpoint_change(info.title, preset=getattr(shared.opts, "forge_preset", None), save=True, refresh=True)
+            # preset is passed so the classic UI shows/keeps the same checkpoint; video switches skip it
+            # so the image preset is not overwritten with Wan.
+            preset = None if body.video else getattr(shared.opts, "forge_preset", None)
+            changed = neo.checkpoint_change(info.title, preset=preset, save=True, refresh=False)
+            if body.modules is not None:
+                mods = _neo_module_list(neo)
+                missing = [m for m in body.modules if os.path.basename(m) not in mods]
+                if missing:
+                    raise HTTPException(404, "module not found: " + ", ".join(missing))
+                changed = neo.modules_change(body.modules, preset=preset, save=True, refresh=False) or changed
+            if changed:
+                neo.refresh_model_loading_parameters()
+            return {"restart": False, "title": info.title, "changed": changed}
+        if shared.opts.sd_model_checkpoint == info.title:
             return {"restart": False, "title": info.title}
         port =request.url.port or getattr(shared.cmd_opts, "port", None) or 7860
         _restart_with_checkpoint(info.title, "127.0.0.1", int(port))
         return {"restart": True, "title": info.title}
+
+    @app.get("/studio/api/server-model")
+    async def server_model():
+        """Checkpoint and VAE/TE modules the server will use for the next generation."""
+        mods = [os.path.basename(m) for m in (getattr(shared.opts, "forge_additional_modules", None) or [])]
+        return {"title": shared.opts.sd_model_checkpoint, "modules": mods, "neo": _neo_main_entry() is not None}
+
+    @app.get("/studio/api/video-models")
+    async def video_models():
+        """Files detected for Wan 2.2 image-to-video (see _video_models)."""
+        return _video_models()
+
+    @app.get("/studio/api/video/latest")
+    async def latest_video(after: float):
+        """
+        The video Neo saved for the last generation. /sdapi/v1/img2img does not return the file path
+        (only every frame as PNG), so the client asks for the newest video written after the job
+        started (`after`, epoch seconds; a 2 s margin covers clock rounding).
+        """
+        path = _latest_video(after - 2)
+        if not path:
+            raise HTTPException(404, "no video written after the job started")
+        media = "video/webm" if path.lower().endswith(".webm") else "video/x-matroska" if path.lower().endswith(".mkv") else "video/mp4"
+        return FileResponse(path, media_type=media, headers={"Cache-Control": "no-store", "X-Video-Name": quote(os.path.basename(path))})
 
     # static last, so the /studio/api/* routes above take priority
     app.mount("/studio", StaticFiles(directory=STATIC_DIR, html=True), name="sd-studio")

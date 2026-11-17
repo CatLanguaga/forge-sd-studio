@@ -15,6 +15,7 @@
   <nav class="sidebar">
     <div class="brand" title="Studio">S</div>
     <button class="nav-btn active" data-view="generate" title="Generar"><span data-icon="spark"></span><small>Generar</small></button>
+    <button class="nav-btn" data-view="video" title="Animar una imagen (video)"><span data-icon="film"></span><small>Video</small></button>
     <button class="nav-btn" data-view="gallery" title="Mis creaciones"><span data-icon="images"></span><small>Creaciones</small></button>
     <button class="nav-btn" data-view="models" title="Modelos"><span data-icon="cube"></span><small>Modelos</small></button>
     <button class="nav-btn" data-view="configs" title="Configs guardadas"><span data-icon="bookmark"></span><small>Configs</small></button>
@@ -266,6 +267,99 @@
     </section>
   </main>
 
+  <!-- ============ Video view (Wan 2.2 image-to-video, Forge Neo) ============ -->
+  <!-- The "Sesión" results column (#results) is moved here by showView() so both views share one feed. -->
+  <main class="view view-generate" id="view-video">
+    <section class="panel" id="vid-panel">
+      <div class="panel-scroll">
+        <div class="tip" id="vid-missing" hidden></div>
+
+        <div class="block">
+          <div class="block-head"><span class="label">Imagen inicial</span><span class="hint">primer frame del video</span></div>
+          <div class="dropzone" id="vid-drop" tabindex="0" role="button">
+            <span class="dz-icon" data-icon="upload"></span>
+            <div><b>Sube o arrastra una imagen</b><small>o usa “Animar” en cualquier imagen de tus creaciones</small></div>
+            <input type="file" id="vid-file" accept="image/*" hidden>
+          </div>
+          <button class="link-btn base-pick" id="vid-pick" type="button">o elegir de mis creaciones</button>
+          <div class="base-set" id="vid-set" hidden>
+            <div class="base-top">
+              <img id="vid-img" alt="">
+              <div class="base-info">
+                <b id="vid-dims"></b>
+                <small id="vid-src"></small>
+                <div class="base-btns">
+                  <button class="ghost-btn sm" id="vid-change" type="button">Cambiar</button>
+                  <button class="ghost-btn sm danger" id="vid-clear" type="button">Quitar</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="block">
+          <div class="block-head"><span class="label">Movimiento</span><span class="hint">Ctrl + Enter para animar</span></div>
+          <textarea id="vid-prompt" rows="4" placeholder="Describe qué pasa: she turns her head and smiles, hair blowing in the wind, slow camera push-in…"></textarea>
+          <details class="neg">
+            <summary>Prompt negativo</summary>
+            <textarea id="vid-negative" rows="3"></textarea>
+          </details>
+        </div>
+
+        <div class="block">
+          <div class="block-head"><span class="label">Duración</span><span class="hint" id="vid-dur-hint"></span></div>
+          <div class="seg" id="vid-frames">
+            <button type="button" data-f="33"><b>2 s</b><small>33 frames</small></button>
+            <button type="button" data-f="49"><b>3 s</b><small>49 frames</small></button>
+            <button type="button" data-f="81"><b>5 s</b><small>81 frames</small></button>
+          </div>
+        </div>
+
+        <div class="block">
+          <div class="block-head"><span class="label">Resolución</span><span class="hint" id="vid-size-label"></span></div>
+          <div class="chips" id="vid-res">
+            <button type="button" class="chip" data-v="480">480p · rápido</button>
+            <button type="button" class="chip" data-v="576">576p</button>
+            <button type="button" class="chip" data-v="720">720p · lento</button>
+          </div>
+        </div>
+
+        <details class="advanced" id="vid-adv">
+          <summary>Avanzado <button class="link-btn adv-reset" id="vid-adv-reset" type="button">Restablecer</button></summary>
+          <div class="adv-group">
+          <div class="field">
+            <div class="field-head"><span>Pasos</span><input class="num" type="number"></div>
+            <input type="range" id="vid-steps" min="2" max="12" step="1" data-def="4">
+          </div>
+          <div class="field">
+            <div class="field-head"><span>Shift</span><input class="num" type="number"></div>
+            <input type="range" id="vid-shift" min="1" max="12" step="0.5" data-def="5">
+          </div>
+          <div class="field">
+            <div class="field-head"><span>Fuerza LoRA rápida</span><input class="num" type="number"></div>
+            <input type="range" id="vid-lora" min="0" max="1.5" step="0.05" data-def="1">
+          </div>
+          <div class="field">
+            <div class="field-head"><span>CFG</span><input class="num" type="number"></div>
+            <input type="range" id="vid-cfg" min="1" max="6" step="0.5" data-def="1">
+          </div>
+          <div class="field">
+            <div class="field-head"><span>Seed</span></div>
+            <div class="seed-row">
+              <input type="number" id="vid-seed" placeholder="Aleatoria (-1)">
+              <button class="icon-btn" id="vid-seed-random" type="button" title="Aleatoria"><span data-icon="dice"></span></button>
+            </div>
+          </div>
+          <p class="tip">Con la LoRA rápida (lightx2v) usa 4 pasos y CFG 1. Sin ella: ~20 pasos y CFG 3.5 (mucho más lento).</p>
+          </div>
+        </details>
+      </div>
+      <div class="panel-foot">
+        <button class="primary-btn" id="vid-generate" type="button"><span data-icon="film"></span><span id="vid-generate-label">Animar</span></button>
+      </div>
+    </section>
+  </main>
+
   <!-- ============ Gallery view ============ -->
   <main class="view" id="view-gallery">
     <div class="page-head">
@@ -354,7 +448,7 @@
 <div class="lightbox" id="lightbox" hidden>
   <button class="icon-btn lb-close" data-close type="button"><span data-icon="x"></span></button>
   <button class="lb-nav prev" id="lb-prev" type="button"><span data-icon="chevl"></span></button>
-  <div class="lb-stage" id="lb-stage"><img id="lb-img" alt=""></div>
+  <div class="lb-stage" id="lb-stage"><img id="lb-img" alt=""><video id="lb-video" controls loop autoplay muted playsinline hidden></video></div>
   <button class="lb-nav next" id="lb-next" type="button"><span data-icon="chev"></span></button>
   <aside class="lb-side">
     <div class="lb-actions-top">
@@ -362,8 +456,8 @@
       <button class="icon-btn" id="lb-download" type="button" title="Descargar"><span data-icon="download"></span></button>
       <button class="icon-btn danger" id="lb-delete" type="button" title="Borrar del historial"><span data-icon="trash"></span></button>
     </div>
-    <h4>Mejorar</h4>
-    <div class="lb-improve">
+    <h4 class="lb-img-only">Mejorar</h4>
+    <div class="lb-improve lb-img-only">
       <button class="ghost-btn" data-improve="upscale" type="button">Upscale x2</button>
       <button class="ghost-btn" data-improve="refine" type="button">Refinar detalles</button>
       <button class="ghost-btn" data-improve="fix" type="button" id="lb-fix">Arreglar caras/manos</button>
@@ -374,6 +468,8 @@
     </div>
     <h4>Usar</h4>
     <div class="lb-use">
+      <button class="ghost-btn" id="lb-animate" type="button">Animar (video)</button>
+      <button class="ghost-btn" id="lb-lastframe" type="button" hidden>Animar desde el último frame</button>
       <button class="ghost-btn" id="lb-base" type="button">Usar como base</button>
       <button class="ghost-btn" id="lb-reuse" type="button">Reusar parámetros</button>
       <button class="ghost-btn" id="lb-seed" type="button">Fijar esta seed</button>

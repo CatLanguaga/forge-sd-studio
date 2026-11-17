@@ -39,6 +39,7 @@ const ICONS = {
   copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 012-2h10"/>',
   pencil: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>',
   base: '<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 16l5-5 4 4 3-3 6 6"/>',
+  film: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4"/>',
 };
 const icon = (n) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICONS[n] || ''}</svg>`;
 function hydrateIcons(root = document) { $$('[data-icon]', root).forEach((e) => { if (!e.firstChild) e.innerHTML = icon(e.dataset.icon); }); }
@@ -92,7 +93,15 @@ const DB = {
   all() { return this.tx('readonly', (s) => s.getAll()); },
 };
 const urlCache = new Map();
+/** Object URL of a record's file (PNG, or MP4 for kind 'video'). */
 function recURL(r) { if (!urlCache.has(r.id)) urlCache.set(r.id, URL.createObjectURL(r.blob)); return urlCache.get(r.id); }
+/** Object URL of an image to show for a record: the poster frame for videos, the file itself otherwise. */
+function thumbURL(r) {
+  if (r.kind !== 'video' || !r.poster) return recURL(r);
+  const k = r.id + ':poster';
+  if (!urlCache.has(k)) urlCache.set(k, URL.createObjectURL(r.poster));
+  return urlCache.get(k);
+}
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
 /* ======================================================================= constants & state */
@@ -111,15 +120,37 @@ const QUALITY = {
   max: { steps: 28, hires: true, adetailer: true },
 };
 const DEFAULT_NEG = 'lowres, worst quality, low quality, bad anatomy, bad hands, extra fingers, missing fingers, deformed, blurry, jpeg artifacts, watermark, signature, text, username';
+// Standard Wan 2.x negative prompt (English version of the official one). With CFG 1 it has no effect;
+// it matters only if CFG is raised (no lightx2v LoRA).
+const WAN_NEG = 'vivid colors, overexposed, static, blurry details, subtitles, style, artwork, painting, still image, overall gray, worst quality, low quality, jpeg artifacts, ugly, deformed, extra fingers, poorly drawn hands, poorly drawn face, malformed limbs, fused fingers, frozen frame, cluttered background, three legs, crowded background, walking backwards';
 const DEFAULTS = {
   prompt: '', negative: DEFAULT_NEG, aspect: '3:4', width: 960, height: 1280, quality: 'sharp', count: 1, seed: -1,
   sampler: 'DPM++ 2M', scheduler: 'Karras', steps: 28, cfg: 6, clip: 2,
   hires: true, hrScale: 1.5, hrDenoise: 0.35, hrSteps: 14, hrUpscaler: '', adetailer: false, adDenoise: 0.4, adConfidence: 0.3,
   subseed: -1, subseedStrength: 0, loras: [], vae: 'Automatic',
   baseDenoise: 0.45, baseMode: 'edit', baseSize: 'image', baseFit: 1,
+  ...VID_DEFAULTS(),
 };
+/**
+ * Video (Wan 2.2 I2V) settings, kept in S.st with a `vid` prefix so they persist with the rest
+ * but never enter presets (CONFIG_KEYS). Values follow Neo's "wan" preset + lightx2v 4-step LoRA:
+ * Euler/Simple, 4 steps, CFG 1, shift 5.
+ */
+function VID_DEFAULTS() {
+  return {
+    vidPrompt: '', vidNegative: WAN_NEG, vidFrames: 49, vidRes: 480,
+    vidSteps: 4, vidShift: 5, vidLora: 1, vidCfg: 1, vidSeed: -1,
+  };
+}
 const ADV_KEYS = ['sampler', 'scheduler', 'steps', 'cfg', 'clip', 'subseed', 'subseedStrength', 'hrScale', 'hrDenoise', 'hrSteps', 'adDenoise', 'adConfidence'];
-const KIND_LABEL = { txt2img: 'Generar', img2img: 'Transformar', upscale: 'Upscale x2', refine: 'Refinar', fix: 'Caras/manos', variation: 'Variación', upload: 'Subida' };
+const VID_ADV_KEYS = ['vidSteps', 'vidShift', 'vidLora', 'vidCfg'];
+const KIND_LABEL = { txt2img: 'Generar', img2img: 'Transformar', upscale: 'Upscale x2', refine: 'Refinar', fix: 'Caras/manos', variation: 'Variación', upload: 'Subida', video: 'Video' };
+/** Wan output size per quality: target pixel area (long×short side of the 16:9 reference). */
+const VID_RES = { 480: 832 * 480, 576: 1024 * 576, 720: 1280 * 720 };
+const VID_FPS = 16; // fixed in Forge Neo (modules/images.py save_video)
+/** Checkpoints / LoRAs that belong to the video pipeline; hidden from the image model pickers. */
+const isVideoModel = (name) => /(^|[^a-z])(i2v|t2v|wan2[._-]?[12])/i.test(String(name || ''));
+const isVideoLora = (name) => /lightx2v|wan2[._-]?[12]/i.test(String(name || ''));
 
 const S = {
   st: { ...DEFAULTS, ...store.get('studio.settings', {}) },
@@ -130,6 +161,9 @@ const S = {
   previews: null, // {checkpoint:Set, lora:Set} of names with a cover; null = unknown -> always try
   base: null, // { dataURL, blob, w, h, src, info } - session only (too heavy for localStorage)
   pngInfo: null,
+  allModels: [], allLoras: [], // unfiltered server lists (models/loras above hide the video ones)
+  vidBase: null, // start image of the Video view: { blob, dataURL, w, h, src, url }
+  vidModels: null, // /studio/api/video-models result: { ok, missing, high, low, te, vae, lora, lora_low }
 };
 let saveTimer;
 function persist() { clearTimeout(saveTimer); saveTimer = setTimeout(() => store.set('studio.settings', S.st), 250); }
@@ -331,9 +365,17 @@ async function loadServer() {
     const loraNames = await api('/studio/api/lora-names').catch(() => ({}));
     const pv = await api('/studio/api/previews').catch(() => null);
     S.previews = pv ? { checkpoint: new Set(pv.checkpoint), lora: new Set(pv.lora) } : null;
-    Object.assign(S, { models, vaes, loras, loraNames, samplers, schedulers, upscalers, apiOk: true });
+    // Video checkpoints (Wan) and their LoRAs only work in the Video view: keep them out of the image pickers.
+    const imgModels = models.filter((m) => !isVideoModel(m.title));
+    const imgLoras = loras.filter((l) => !isVideoLora(l.name));
+    Object.assign(S, { models: imgModels, allModels: models, vaes, loras: imgLoras, allLoras: loras, loraNames, samplers, schedulers, upscalers, apiOk: true });
     S.hasAD = [...(scripts.txt2img || [])].some((n) => /adetailer/i.test(n));
-    S.model = opts.sd_model_checkpoint || '';
+    // After a video job the server stays on the Wan checkpoint. The image side keeps working with the
+    // last image model the user picked (re-loaded by ensureImageModel() before the next image job).
+    const srv = opts.sd_model_checkpoint || '';
+    const remembered = store.get('studio.imageModel', '');
+    S.model = !isVideoModel(srv) ? srv : (imgModels.find((m) => m.title === remembered) || imgModels[0] || {}).title || srv;
+    if (!isVideoModel(S.model)) store.set('studio.imageModel', S.model);
     fillSelect('#vae-select', vaeOptions().map(([v]) => v), vaeOptions().map(([, l]) => l));
     const vae = resolveVae(S.st.vae);
     if (!vae) toast('VAE guardado no encontrado: ' + S.st.vae + '. Usando Automático.', 'err');
@@ -352,6 +394,7 @@ async function loadServer() {
     S.st.loras = S.st.loras.filter((l) => loras.some((x) => x.name === l.name));
     $('#lb-fix').hidden = !S.hasAD;
     syncUI(); renderModelCard(); renderModelsPage(); setStatus();
+    if (S.neo) loadVideoModels(); else renderVidMissing();
   } catch (e) {
     S.apiOk = false; setStatus();
     if (S.warned) return;
@@ -368,7 +411,9 @@ function setStatus() {
   const q = S.queue.length + (S.running ? 1 : 0);
   $('#status').innerHTML = `<span><i class="dot ${S.apiOk ? '' : 'off'}"></i>${S.apiOk ? 'Conectado' : 'Sin conexión'}</span>` + (q ? `<span>${q} en proceso</span>` : '');
   const verb = S.base ? 'Transformar' : 'Generar';
-  $('#generate-label').textContent = S.running ? `Agregar a la cola${S.queue.length ? ` (${S.queue.length})` : ''}` : (S.st.count > 1 ? `${verb} ${S.st.count}` : verb);
+  const queued = `Agregar a la cola${S.queue.length ? ` (${S.queue.length})` : ''}`;
+  $('#generate-label').textContent = S.running ? queued : (S.st.count > 1 ? `${verb} ${S.st.count}` : verb);
+  $('#vid-generate-label').textContent = S.running ? queued : 'Animar';
 }
 
 /* ======================================================================= models, VAE, LoRAs */
@@ -398,7 +443,7 @@ async function setCheckpoint(title) {
     // Safe path: the server saves the checkpoint and restarts itself (hot-swap leaks RAM and segfaults).
     const r = await api('/studio/api/switch-checkpoint', { title });
     if (r.restart) await waitForRestart(r.title, (msg) => busy(msg + ' — ' + shortName(title)));
-    S.model = r.title; toast('Modelo listo: ' + shortName(title), 'ok');
+    S.model = r.title; store.set('studio.imageModel', r.title); toast('Modelo listo: ' + shortName(title), 'ok');
   } catch (e) { toast('Error al cambiar modelo: ' + e.message, 'err'); return false; }
   finally { busy(''); }
   renderModelCard(); renderModelsPage();
@@ -550,7 +595,12 @@ function renderLoraGrid(grid, filter = '') {
   });
 }
 
-function openPicker(kind) {
+/**
+ * Model / LoRA / history picker.
+ * @param {'checkpoint'|'lora'|'history'} kind
+ * @param {(blob: Blob) => void} [onPick]  history only: what to do with the chosen image (default: img2img base)
+ */
+function openPicker(kind, onPick) {
   const m = $('#picker'); m.hidden = false;
   $('#picker-title').textContent = { checkpoint: 'Elegir modelo', lora: 'Agregar LoRAs', history: 'Elegir imagen base' }[kind];
   const search = $('#picker-search'); search.value = '';
@@ -561,11 +611,11 @@ function openPicker(kind) {
     if (kind === 'history') {
       DB.all().then((all) => {
         grid.innerHTML = '';
-        const list = all.sort((a, b) => b.created - a.created).filter((r) => !f || (r.params?.prompt || '').toLowerCase().includes(f));
+        const list = all.sort((a, b) => b.created - a.created).filter((r) => r.kind !== 'video' && (!f || (r.params?.prompt || '').toLowerCase().includes(f)));
         if (!list.length) grid.append(el('div', 'muted', 'No hay imágenes en el historial.'));
         list.forEach((r) => {
           const t = el('div', 'thumb-card'); const img = el('img'); img.src = recURL(r); img.loading = 'lazy'; t.append(img);
-          t.onclick = () => { m.hidden = true; setBase(r.blob, 'De mis creaciones'); };
+          t.onclick = () => { m.hidden = true; (onPick || ((b) => setBase(b, 'De mis creaciones')))(r.blob); };
           grid.append(t);
         });
       });
@@ -665,6 +715,8 @@ async function runJob(job) {
   job.state = 'running'; updateTaskActions(job);
   const stop = startPolling(job);
   try {
+    // A previous video job may have left the server on the Wan checkpoint + modules.
+    if (job.kind !== 'video' && job.kind !== 'upscale') await ensureImageModel();
     const res = await job.exec();
     stop();
     const recs = job.collect ? await job.collect(res) : await collectTxt2img(job, res);
@@ -743,7 +795,7 @@ function updateTaskActions(job) {
     btn('Cancelar', 'x', () => cancelJob(job));
   } else if (job.state === 'done') {
     if (job.records.length > 1) btn('Comparar', 'grid', () => openCompare(job.records));
-    if (job.kind === 'img2img') btn('Otra vez', 'redo', () => enqueue({ ...job, card: null, records: null }), 'Repetir (seed nueva si era aleatoria)');
+    if (job.kind === 'img2img' || job.kind === 'video') btn('Otra vez', 'redo', () => enqueue({ ...job, card: null, records: null }), 'Repetir (seed nueva si era aleatoria)');
     if (job.kind === 'txt2img') btn('Otra vez', 'redo', () => { const st = { ...job.st, seed: -1 }; enqueue({ ...job, st, card: null, records: null, exec: () => api('/sdapi/v1/txt2img', txt2imgPayload(st)) }); }, 'Mismos ajustes, seeds nuevas');
   } else if (job.state === 'error' || job.state === 'cancelled') {
     btn('Quitar', 'x', () => job.card.remove());
@@ -770,9 +822,10 @@ function fillTask(job) {
 
 function thumb(r, list) {
   const t = el('div', 'thumb-card'); t.dataset.id = r.id;
-  const img = el('img'); img.src = recURL(r); img.alt = ''; img.loading = 'lazy'; t.append(img);
+  const img = el('img'); img.src = thumbURL(r); img.alt = ''; img.loading = 'lazy'; t.append(img);
   const badges = el('div', 'badges');
-  if (r.kind !== 'txt2img') badges.append(el('span', 'badge', esc(KIND_LABEL[r.kind])));
+  if (r.kind === 'video') badges.append(el('span', 'badge', `▶ ${r.frames ? (r.frames / VID_FPS).toFixed(1) + ' s' : 'Video'}`));
+  else if (r.kind !== 'txt2img') badges.append(el('span', 'badge', esc(KIND_LABEL[r.kind])));
   if (r.w) badges.append(el('span', 'badge', `${r.w}×${r.h}`));
   if (r.seed >= 0) {
     const sb = el('button', 'badge seed-badge', `seed ${r.seed}`); sb.type = 'button'; sb.title = 'Copiar seed';
@@ -782,8 +835,13 @@ function thumb(r, list) {
   t.append(badges);
   const hb = el('div', 'hover-bar');
   const hbtn = (label, title, fn) => { const b = el('button', '', label); b.type = 'button'; b.title = title; b.onclick = (e) => { e.stopPropagation(); fn(); }; hb.append(b); };
-  hbtn('Usar como base', 'Editar esta imagen (img2img)', () => setBase(r.blob, 'De mis creaciones'));
-  if (r.seed >= 0) hbtn('Fijar seed', 'Usar esta seed en Generar', () => { S.st.seed = r.seed; syncUI(); persist(); toast(`Seed fijada: ${r.seed}`, 'ok'); });
+  if (r.kind === 'video') {
+    hbtn('Seguir animando', 'Nuevo video que empieza en el último frame de este', () => animateFromLastFrame(r));
+  } else {
+    hbtn('Usar como base', 'Editar esta imagen (img2img)', () => setBase(r.blob, 'De mis creaciones'));
+    hbtn('Animar', 'Crear un video desde esta imagen', () => setVidBase(r.blob, 'De mis creaciones'));
+    if (r.seed >= 0) hbtn('Fijar seed', 'Usar esta seed en Generar', () => { S.st.seed = r.seed; syncUI(); persist(); toast(`Seed fijada: ${r.seed}`, 'ok'); });
+  }
   t.append(hb);
   const fav = el('button', 'fav' + (r.fav ? ' on' : ''), icon('star')); fav.type = 'button'; fav.title = 'Favorita';
   fav.onclick = (e) => { e.stopPropagation(); toggleFav(r); };
@@ -832,10 +890,18 @@ const LB = { list: [], i: 0 };
 function openLightbox(list, i) {
   LB.list = list; LB.i = Math.max(0, i); $('#lightbox').hidden = false; renderLightbox();
 }
-function closeLightbox() { $('#lightbox').hidden = true; }
+function closeLightbox() { $('#lightbox').hidden = true; const v = $('#lb-video'); v.pause(); v.removeAttribute('src'); v.load(); }
 function renderLightbox() {
   const r = LB.list[LB.i]; if (!r) { closeLightbox(); return; }
-  $('#lb-img').src = recURL(r);
+  const isVid = r.kind === 'video', v = $('#lb-video');
+  $('#lb-img').hidden = isVid; v.hidden = !isVid;
+  if (isVid) { if (v.getAttribute('src') !== recURL(r)) { v.src = recURL(r); v.play().catch(() => {}); } }
+  else { v.pause(); v.removeAttribute('src'); $('#lb-img').src = recURL(r); }
+  // image-only actions make no sense on a video record
+  $$('.lb-img-only').forEach((x) => { x.hidden = isVid; });
+  ['#lb-base', '#lb-animate', '#lb-saveconfig', '#lb-cover'].forEach((s) => { $(s).hidden = isVid; });
+  $('#lb-lastframe').hidden = !isVid;
+  $('#lb-fix').hidden = isVid || !S.hasAD;
   $('#lb-prev').hidden = LB.i <= 0; $('#lb-next').hidden = LB.i >= LB.list.length - 1;
   $('#lb-fav').classList.toggle('on', !!r.fav);
   renderParams($('#lb-meta'), parseInfotext(r.infotext), r);
@@ -845,7 +911,12 @@ function bindLightbox() {
   $('#lb-prev').onclick = () => { LB.i--; renderLightbox(); };
   $('#lb-next').onclick = () => { LB.i++; renderLightbox(); };
   $('#lb-fav').onclick = () => toggleFav(LB.list[LB.i]);
-  $('#lb-download').onclick = () => { const r = LB.list[LB.i]; const a = el('a'); a.href = recURL(r); a.download = `studio-${r.seed >= 0 ? r.seed : r.id}.png`; a.click(); };
+  $('#lb-download').onclick = () => {
+    const r = LB.list[LB.i]; const a = el('a'); a.href = recURL(r);
+    a.download = `studio-${r.seed >= 0 ? r.seed : r.id}.${r.kind === 'video' ? (r.ext || 'mp4') : 'png'}`; a.click();
+  };
+  $('#lb-animate').onclick = () => { const r = LB.list[LB.i]; setVidBase(r.blob, 'De mis creaciones'); };
+  $('#lb-lastframe').onclick = () => animateFromLastFrame(LB.list[LB.i]);
   $('#lb-delete').onclick = async () => {
     const r = LB.list[LB.i]; await DB.del(r.id);
     $$(`[data-id="${r.id}"]`).forEach((n) => n.remove());
@@ -856,8 +927,16 @@ function bindLightbox() {
   $$('[data-improve]').forEach((b) => b.onclick = () => improve(LB.list[LB.i], b.dataset.improve));
   $('#var-strength').oninput = (e) => { $('#var-o').textContent = e.target.value; };
   $('#lb-base').onclick = () => { const r = LB.list[LB.i]; closeLightbox(); setBase(r.blob, 'De mis creaciones'); };
-  $('#lb-reuse').onclick = async () => { const r = LB.list[LB.i]; closeLightbox(); await applySettings({ ...r.params, checkpoint: r.model, vae: r.vae }, true); showView('generate'); toast('Parámetros cargados.', 'ok'); };
-  $('#lb-seed').onclick = () => { const r = LB.list[LB.i]; S.st.seed = r.seed; syncUI(); persist(); toast(`Seed fijada: ${r.seed}`, 'ok'); };
+  $('#lb-reuse').onclick = async () => {
+    const r = LB.list[LB.i]; closeLightbox();
+    if (r.kind === 'video') { reuseVideoParams(r); return; }
+    await applySettings({ ...r.params, checkpoint: r.model, vae: r.vae }, true); showView('generate'); toast('Parámetros cargados.', 'ok');
+  };
+  $('#lb-seed').onclick = () => {
+    const r = LB.list[LB.i];
+    if (r.kind === 'video') { S.st.vidSeed = r.seed; syncVideoUI(); } else { S.st.seed = r.seed; syncUI(); }
+    persist(); toast(`Seed fijada: ${r.seed}`, 'ok');
+  };
   $('#lb-saveconfig').onclick = () => { const r = LB.list[LB.i]; saveConfig({ ...r.params, checkpoint: r.model, vae: r.vae }, r); };
   $('#lb-cover').onclick = async () => {
     const r = LB.list[LB.i]; const name = r.model || S.model;
@@ -881,7 +960,7 @@ function openCompare(records) {
   CMP.cells = []; CMP.s = 1; CMP.x = 0; CMP.y = 0;
   records.forEach((r) => {
     const c = el('div', 'cmp-cell' + (r.fav ? ' fav' : ''));
-    const img = el('img'); img.src = recURL(r); img.alt = ''; c.append(img);
+    const img = el('img'); img.src = thumbURL(r); img.alt = ''; c.append(img);
     const bar = el('div', 'cmp-bar', `<span class="badge">Seed ${r.seed >= 0 ? r.seed : '—'}</span>`);
     const mk = (cls, html, title, fn) => { const b = el('button', cls, html); b.type = 'button'; b.title = title; b.onclick = (e) => { e.stopPropagation(); fn(); }; bar.append(b); return b; };
     mk('cmp-fav' + (r.fav ? ' on' : ''), icon('star'), 'Favorita', () => toggleFav(r));
@@ -1188,6 +1267,214 @@ function renderParams(dl, parsed, rec) {
   if (!dl.children.length) dl.append(el('dd', 'muted', 'Sin parámetros guardados.'));
 }
 
+/* ======================================================================= video (Wan 2.2 I2V, Forge Neo) */
+/*
+ * How it runs on Forge Neo (no Neo code changes):
+ * - I2V is a plain /sdapi/v1/img2img call with batch_size = frames (Neo rounds to 4k+1) and
+ *   denoising 1.0; Neo builds the I2V conditioning from the init image.
+ * - SINGLE-MODEL mode: only the Wan 2.2 LOW-noise checkpoint + its lightx2v LoRA run all steps.
+ *   The official high→low pair (Neo Refiner: top-level refiner_checkpoint / refiner_switch_at; the
+ *   alwayson_scripts.Refiner form is ignored by the API because its setup is UI-only) needs ~26-30 GB
+ *   of RAM in Neo and crashed on this 39 GB machine with the usual apps open.
+ * - Shift is sent as distilled_cfg_scale (Neo relabels that slider "Shift" for Wan).
+ * - Neo writes the MP4 itself (ffmpeg, 16 fps) but the API never returns its path, so the frames are
+ *   not sent back (send_images:false) and /studio/api/video/latest fetches the file afterwards.
+ */
+const r16 = (n) => Math.max(256, Math.round(n / 16) * 16);
+const VID_MISSING_LABEL = {
+  'forge-neo': 'Forge Neo (reForge no soporta Wan)',
+  low: 'modelo Wan 2.2 I2V low-noise → models/Stable-diffusion',
+  te: 'text encoder umt5_xxl → models/text_encoder',
+  vae: 'wan_2.1_vae → models/VAE',
+};
+
+/** Output size: start image aspect kept, scaled to the chosen resolution's pixel area, multiples of 16. */
+function vidSize(st = S.st) {
+  const area = VID_RES[st.vidRes] || VID_RES[480];
+  const b = S.vidBase || { w: 480, h: 832 };
+  const k = Math.sqrt(area / (b.w * b.h));
+  return [r16(b.w * k), r16(b.h * k)];
+}
+/** Frames Neo will actually render (batch_size rounded down to 4k+1). */
+const vidRealFrames = (f) => Math.floor((f - 1) / 4) * 4 + 1;
+
+async function loadVideoModels() {
+  try { S.vidModels = await api('/studio/api/video-models'); } catch { S.vidModels = null; }
+  renderVidMissing();
+  return S.vidModels;
+}
+function renderVidMissing() {
+  const box = $('#vid-missing'); const vm = S.vidModels;
+  let html = '';
+  if (S.apiOk && !S.neo) html = '<b>El video necesita Forge Neo.</b> Este server es reForge.';
+  else if (vm && !vm.ok) html = '<b>Faltan archivos para video:</b><br>' + vm.missing.map((k) => '• ' + esc(VID_MISSING_LABEL[k] || k)).join('<br>') + '<br>Después pulsa Refrescar en Modelos.';
+  else if (vm && !vm.lora_low) html = 'No se encontró la LoRA rápida lightx2v (I2V low_noise). Sin ella usa ~20 pasos y CFG 3.5 en Avanzado.';
+  box.innerHTML = html; box.hidden = !html;
+}
+
+async function setVidBase(blob, src) {
+  const [dataURL, size] = await Promise.all([blobToDataURL(blob), imgSize(blob)]);
+  if (!size.w) { toast('No se pudo leer la imagen.', 'err'); return; }
+  if (S.vidBase?.url) URL.revokeObjectURL(S.vidBase.url);
+  S.vidBase = { blob, dataURL, w: size.w, h: size.h, src, url: URL.createObjectURL(blob) };
+  closeLightbox(); $('#picker').hidden = true;
+  showView('video'); syncVideoUI();
+}
+function clearVidBase() { if (S.vidBase?.url) URL.revokeObjectURL(S.vidBase.url); S.vidBase = null; syncVideoUI(); }
+
+function syncVideoUI() {
+  const st = S.st, b = S.vidBase;
+  if (document.activeElement !== $('#vid-prompt')) $('#vid-prompt').value = st.vidPrompt;
+  if (document.activeElement !== $('#vid-negative')) $('#vid-negative').value = st.vidNegative;
+  $$('#vid-frames button').forEach((x) => x.classList.toggle('active', +x.dataset.f === +st.vidFrames));
+  $$('#vid-res .chip').forEach((c) => c.classList.toggle('active', +c.dataset.v === +st.vidRes));
+  setRange('vid-steps', st.vidSteps); setRange('vid-shift', st.vidShift);
+  setRange('vid-lora', st.vidLora); setRange('vid-cfg', st.vidCfg);
+  $('#vid-seed').value = st.vidSeed >= 0 ? st.vidSeed : '';
+  const [w, h] = vidSize(st);
+  $('#vid-size-label').textContent = b ? `${w}×${h}` : '';
+  $('#vid-dur-hint').textContent = `${VID_FPS} fps`;
+  $('#vid-drop').hidden = !!b; $('#vid-pick').hidden = !!b; $('#vid-set').hidden = !b;
+  if (b) {
+    if ($('#vid-img').getAttribute('src') !== b.url) $('#vid-img').src = b.url;
+    $('#vid-dims').textContent = `${b.w} × ${b.h}`;
+    $('#vid-src').textContent = b.src;
+  }
+  renderVidMissing();
+}
+
+function bindVideo() {
+  const drop = $('#vid-drop'), file = $('#vid-file');
+  drop.onclick = () => file.click();
+  drop.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); file.click(); } };
+  file.onchange = (e) => { const f = e.target.files[0]; if (f) setVidBase(f, 'Subida: ' + f.name); e.target.value = ''; };
+  ['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, () => drop.classList.add('over')));
+  drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+  $('#vid-pick').onclick = () => openPicker('history', (b) => setVidBase(b, 'De mis creaciones'));
+  $('#vid-change').onclick = () => file.click();
+  $('#vid-clear').onclick = clearVidBase;
+  $('#vid-prompt').addEventListener('input', (e) => { S.st.vidPrompt = e.target.value; persist(); });
+  $('#vid-negative').addEventListener('input', (e) => { S.st.vidNegative = e.target.value; persist(); });
+  $('#vid-prompt').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); generateVideo(); } });
+  $$('#vid-frames button').forEach((b) => b.onclick = () => { S.st.vidFrames = +b.dataset.f; syncVideoUI(); persist(); });
+  $$('#vid-res .chip').forEach((c) => c.onclick = () => { S.st.vidRes = +c.dataset.v; syncVideoUI(); persist(); });
+  const num = (id, key) => $('#' + id).addEventListener('input', (e) => { S.st[key] = +e.target.value; paintRange(e.target); persist(); });
+  num('vid-steps', 'vidSteps'); num('vid-shift', 'vidShift'); num('vid-lora', 'vidLora'); num('vid-cfg', 'vidCfg');
+  $('#vid-seed').addEventListener('change', (e) => { const v = parseInt(e.target.value, 10); S.st.vidSeed = Number.isFinite(v) && v >= 0 ? v : -1; persist(); });
+  $('#vid-seed-random').onclick = () => { S.st.vidSeed = -1; syncVideoUI(); persist(); };
+  $('#vid-adv-reset').onclick = (e) => {
+    e.preventDefault(); e.stopPropagation();
+    const d = VID_DEFAULTS(); VID_ADV_KEYS.forEach((k) => { S.st[k] = d[k]; });
+    syncVideoUI(); persist(); toast('Avanzado de video restablecido.');
+  };
+  $('#vid-generate').onclick = generateVideo;
+}
+
+/** Server-side checkpoint + VAE/TE modules (Neo). */
+const serverModel = () => api('/studio/api/server-model');
+/**
+ * Before an image job: if a video job left the server on Wan (checkpoint and/or umt5 + Wan VAE
+ * modules), switch back to the image checkpoint and clear those modules. No-op on reForge.
+ */
+async function ensureImageModel() {
+  if (!S.neo || !S.model) return;
+  const srv = await serverModel().catch(() => null); if (!srv) return;
+  const vidMods = (srv.modules || []).some((m) => /umt5|wan/i.test(m));
+  if (srv.title === S.model && !vidMods) return;
+  await api('/studio/api/switch-checkpoint', { title: S.model, modules: vidMods ? [] : undefined });
+}
+/** Before a video job: load the Wan low-noise checkpoint with umt5 + Wan VAE (lazy, on next generation). */
+async function ensureVideoModel(vm) {
+  const srv = await serverModel().catch(() => null);
+  const want = [vm.te, vm.vae];
+  if (srv && srv.title === vm.low && want.every((m) => srv.modules.includes(m)) && srv.modules.length === want.length) return;
+  await api('/studio/api/switch-checkpoint', { title: vm.low, modules: want, video: true });
+}
+
+async function generateVideo() {
+  if (!S.apiOk) { toast('Sin conexión con la API.', 'err'); return; }
+  if (!S.neo) { toast('El video necesita Forge Neo.', 'err'); return; }
+  if (!S.vidBase) { toast('Elige la imagen inicial.', 'err'); return; }
+  const vm = S.vidModels?.ok ? S.vidModels : await loadVideoModels();
+  if (!vm?.ok) { toast('Faltan modelos de video (ver aviso).', 'err'); showView('video'); return; }
+  const st = JSON.parse(JSON.stringify(S.st));
+  const [w, h] = vidSize(st);
+  const base = S.vidBase;
+  const lora = vm.lora_low && st.vidLora > 0 ? `<lora:${vm.lora_low}:${st.vidLora}>` : '';
+  const payload = {
+    prompt: [st.vidPrompt.trim(), lora].filter(Boolean).join(' '), negative_prompt: st.vidNegative,
+    sampler_name: 'Euler', scheduler: 'Simple', steps: st.vidSteps, cfg_scale: st.vidCfg, distilled_cfg_scale: st.vidShift,
+    seed: st.vidSeed >= 0 ? st.vidSeed : -1, batch_size: st.vidFrames, n_iter: 1,
+    width: w, height: h, init_images: [base.dataURL], denoising_strength: 1, resize_mode: 1,
+    save_images: false, send_images: false,
+  };
+  let t0 = 0;
+  const job = {
+    kind: 'video', title: st.vidPrompt || 'Video', count: 1, ar: w / h,
+    st: { ...st, width: w, height: h },
+    exec: async () => { await ensureVideoModel(vm); t0 = Date.now() / 1000; return api('/sdapi/v1/img2img', payload); },
+    collect: (res) => collectVideo(job, res, t0, base, vm),
+  };
+  showView('video');
+  enqueue(job);
+}
+
+/** Turn a finished video job into one history record (mp4 blob + poster frame). */
+async function collectVideo(job, res, t0, base, vm) {
+  let info = {}; try { info = JSON.parse(res.info || '{}'); } catch { /* ignore */ }
+  const resp = await fetch(`/studio/api/video/latest?after=${t0}`);
+  if (!resp.ok) throw new Error('Neo no guardó ningún video (¿cancelado, o FFmpeg no está en el PATH?)');
+  const blob = await resp.blob();
+  const name = decodeURIComponent(resp.headers.get('X-Video-Name') || '');
+  const poster = (await videoFrame(blob, false)) || base.blob;
+  const seed = info.all_seeds?.[0] ?? info.seed ?? -1;
+  const r = {
+    id: uid(), created: Date.now(), kind: 'video', blob, poster, ext: (name.split('.').pop() || 'mp4').toLowerCase(),
+    w: job.st.width, h: job.st.height, frames: vidRealFrames(job.st.vidFrames), seed,
+    model: vm.low, vae: vm.vae, infotext: (info.infotexts || [])[0] || '', params: job.st, parent: null, fav: false,
+  };
+  await DB.put(r);
+  return [r];
+}
+
+/**
+ * Grab one frame of a video blob as an image.
+ * @param {Blob} blob     video file
+ * @param {boolean} atEnd last frame (PNG, to continue animating) instead of the first (JPEG poster)
+ * @returns {Promise<Blob|null>} null if the browser cannot decode it within 8 s
+ */
+function videoFrame(blob, atEnd) {
+  return new Promise((resolve) => {
+    const v = document.createElement('video'); v.muted = true; v.playsInline = true; v.preload = 'auto';
+    const url = URL.createObjectURL(blob); let done = false;
+    const finish = (b) => { if (done) return; done = true; clearTimeout(timer); URL.revokeObjectURL(url); v.removeAttribute('src'); resolve(b); };
+    const timer = setTimeout(() => finish(null), 8000);
+    v.onloadedmetadata = () => { v.currentTime = atEnd ? Math.max(0, v.duration - 0.02) : 0.001; };
+    v.onseeked = () => {
+      const c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight;
+      c.getContext('2d').drawImage(v, 0, 0);
+      c.toBlob((b) => finish(b), atEnd ? 'image/png' : 'image/jpeg', 0.9);
+    };
+    v.onerror = () => finish(null);
+    v.src = url;
+  });
+}
+/** Start a new video from the last frame of `r` (chain clips into a longer one). */
+async function animateFromLastFrame(r) {
+  const b = await videoFrame(r.blob, true);
+  if (!b) { toast('No se pudo leer el último frame.', 'err'); return; }
+  await setVidBase(b, 'Último frame de un video');
+}
+/** Load a video record's settings into the Video view; its first frame becomes the start image. */
+async function reuseVideoParams(r) {
+  const p = r.params || {};
+  Object.keys(VID_DEFAULTS()).forEach((k) => { if (p[k] !== undefined) S.st[k] = p[k]; });
+  persist();
+  if (r.poster) await setVidBase(r.poster, 'Primer frame del video');
+  else { showView('video'); syncVideoUI(); }
+  toast('Parámetros del video cargados.', 'ok');
+}
+
 /* ======================================================================= base image (img2img) */
 async function setBase(blob, src) {
   const [dataURL, size] = await Promise.all([blobToDataURL(blob), imgSize(blob)]);
@@ -1264,6 +1551,9 @@ function bindPngInfo() {
 function showView(v) {
   $$('.view').forEach((x) => x.classList.toggle('active', x.id === 'view-' + v));
   $$('.nav-btn[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
+  // Generate and Video share the "Sesión" feed: move that column into whichever is shown.
+  if (v === 'generate' || v === 'video') { const view = $('#view-' + v), res = $('#results'); if (res.parentElement !== view) view.append(res); }
+  if (v === 'video') { syncVideoUI(); loadVideoModels(); }
   if (v === 'gallery') renderGallery();
   if (v === 'configs') renderConfigs();
   if (v === 'models') renderModelsPage();
@@ -1307,6 +1597,7 @@ function bindGlobal() {
     const v = ($('.view.active')?.id || '').slice(5);
     if (v === 'pnginfo') showPngInfo(f);
     else if (v === 'generate') setBase(f, 'Subida: ' + f.name);
+    else if (v === 'video') setVidBase(f, 'Subida: ' + f.name);
     else { showView('gallery'); handleUpload(f); }
   });
   window.addEventListener('beforeunload', (e) => { if (S.running || S.queue.length) { e.preventDefault(); e.returnValue = ''; } });
@@ -1316,8 +1607,8 @@ function bindGlobal() {
   hydrateIcons();
   enhanceRanges();
   document.addEventListener('input', (e) => { if (e.target.matches?.('input[type=range]')) paintRange(e.target); });
-  renderStatic(); bindInputs(); bindLightbox(); bindCompare(); bindGlobal(); bindPngInfo();
-  syncUI(); setStatus();
+  renderStatic(); bindInputs(); bindVideo(); bindLightbox(); bindCompare(); bindGlobal(); bindPngInfo();
+  syncUI(); syncVideoUI(); setStatus();
   await loadServer();
   setInterval(async () => { if (!S.apiOk) await loadServer(); }, 5000);
 })();

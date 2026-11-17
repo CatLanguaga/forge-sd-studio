@@ -216,7 +216,8 @@ input[type=checkbox] { accent-color: var(--accent); width: 16px; height: 16px; }
 /* ---------------- lightbox ---------------- */
 .lightbox { position: fixed; inset: 0; z-index: 60; background: rgba(5, 5, 8, .94); display: grid; grid-template-columns: 1fr 320px; animation: fade .15s; }
 .lb-stage { display: grid; place-items: center; padding: 24px 64px; min-width: 0; min-height: 0; overflow: hidden; }
-.lb-stage img { max-width: 100%; max-height: calc(100vh - 48px); border-radius: 8px; box-shadow: var(--shadow); }
+.lb-stage img, .lb-stage video { max-width: 100%; max-height: calc(100vh - 48px); border-radius: 8px; box-shadow: var(--shadow); }
+.lb-stage video { background: #000; }
 .lb-close { position: absolute; top: 16px; left: 16px; z-index: 2; }
 .lb-nav { position: absolute; top: 50%; transform: translateY(-50%); width: 44px; height: 64px; border: 0; border-radius: 12px; background: rgba(255, 255, 255, .06); color: #ccc; display: grid; place-items: center; z-index: 2; }
 .lb-nav:hover { background: rgba(255, 255, 255, .12); }
@@ -369,7 +370,7 @@ select:hover, .field .num:hover { border-color: var(--line-2); }
   .lb-side { max-height: 45vh; border-left: 0; border-top: 1px solid var(--line); }
   .lb-nav.next { right: 12px; }
   .lb-stage { padding: 56px 16px 12px; }
-  .lb-stage img { max-height: 50vh; }
+  .lb-stage img, .lb-stage video { max-height: 50vh; }
   .pi-result { grid-template-columns: 1fr; }
   .pi-img { position: static; }
 }
