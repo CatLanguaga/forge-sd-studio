@@ -537,10 +537,18 @@ function renderLoraChips() {
     const info = S.loras.find((x) => x.name === l.name);
     const chip = el('div', 'lora-chip');
     chip.append(coverEl('thumb', 'lora', l.name));
-    const mid = el('div', '', `<div class="name" title="${esc(l.name)} · clic para renombrar">${esc(shortName(loraLabel(l.name)))}</div><div class="w"><input type="range" min="-1" max="2" step="0.05" value="${l.weight}"><output>${l.weight}</output></div>`);
+    const mid = el('div', '', `<div class="name" title="${esc(l.name)} · clic para renombrar">${esc(shortName(loraLabel(l.name)))}</div><div class="w"><input type="range" min="-1" max="8" step="0.05" value="${l.weight}"><input class="w-num" type="number" min="-1" max="8" step="0.01" value="${l.weight}" title="Fuerza exacta (-1 a 8)" aria-label="Fuerza de la LoRA"></div>`);
     $('.name', mid).onclick = () => renameLora(l.name);
-    const range = $('input', mid);
-    range.oninput = () => { l.weight = +range.value; $('output', mid).textContent = range.value; persist(); };
+    const range = $('input[type=range]', mid), num = $('.w-num', mid);
+    range.oninput = () => { l.weight = +range.value; num.value = range.value; persist(); };
+    // The typed value is the source of truth: the slider snaps to 0.05, so never read the weight back from it here.
+    const commitWeight = () => {
+      const v = parseFloat(num.value);
+      if (Number.isFinite(v)) l.weight = Math.round(Math.min(8, Math.max(-1, v)) * 100) / 100;
+      num.value = l.weight; range.value = l.weight; paintRange(range); persist();
+    };
+    num.onchange = commitWeight;
+    num.onkeydown = (e) => { if (e.key === 'Enter') { commitWeight(); num.blur(); } };
     paintRange(range);
     chip.append(mid);
     const rm = el('button', 'icon-btn', icon('x')); rm.type = 'button'; rm.title = 'Quitar'; rm.style.cssText = 'width:30px;height:30px';
