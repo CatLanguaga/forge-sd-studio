@@ -576,6 +576,13 @@ function modelCard(kind, item, opts = {}) {
     if (S.loraNames[item.name]) body.append(el('div', 'sub file', esc(shortName(item.name))));
   }
   if (opts.sub) body.append(el('div', 'sub', esc(opts.sub)));
+  if (kind === 'lora' && opts.onInfo) {
+    const inf = el('span', 'link-btn', 'palabras clave');
+    inf.setAttribute('role', 'button');
+    inf.style.cssText = 'font-size:11px;margin-top:4px;display:inline-block';
+    inf.onclick = (e) => { e.stopPropagation(); opts.onInfo(item.name); };
+    body.append(inf);
+  }
   card.append(body);
   card.onclick = opts.onClick;
   return card;
@@ -600,6 +607,7 @@ function renderLoraGrid(grid, filter = '') {
     const trig = loraTriggers(l);
     grid.append(modelCard('lora', l, {
       active, sub: trig.length ? trig.slice(0, 3).join(', ') : '',
+      onInfo: (n) => hxLoraInfo(n),
       onClick: () => { toggleLora(l.name, !active); renderLoraGrid(grid, filter); if (grid.id !== 'lora-grid-page') renderModelsPage(); },
     }));
   });
@@ -1822,4 +1830,388 @@ function bindGlobal() {
   syncUI(); syncVideoUI(); setStatus();
   await loadServer();
   setInterval(async () => { if (!S.apiOk) await loadServer(); }, 5000);
+})();
+/* ==============================================================================
+   Hermes: biblioteca de personajes (characters.json) + palabras clave de LoRAs
+   Agregado sobre sd-studio. Usa los helpers del propio studio (S, api, el, $,
+   addToPrompt, toggleLora, setCheckpoint, renderLoraChips, persist).
+   ============================================================================== */
+const HX = { chars: [], loaded: false, group: 'Todos', q: '', cur: null, infoCache: {} };
+
+async function hxLoadChars() {
+  try {
+    const r = await api('/studio/api/characters');
+    HX.chars = r.characters || [];
+  } catch (e) {
+    HX.chars = [];
+    console.warn('[hermes] characters:', e.message);
+  }
+  HX.loaded = true;
+}
+
+/** Modelo cargado que mejor corresponde a la base del personaje (null = dejar el actual). */
+function hxModelForBase(base) {
+  const b = String(base || '').toLowerCase();
+  const pick = (re) => S.models.find((m) => re.test(m.title)) || null;
+  if (b.includes('illustrious')) return pick(/illustrious/i);
+  if (b.includes('noob')) return pick(/noob/i);
+  if (b.includes('anima')) return pick(/anima/i);
+  if (b.includes('pony')) return pick(/pony/i);
+  return null;
+}
+
+function hxFindLora(c) {
+  const want = String(c.lora || '').toLowerCase();
+  return S.loras.find((x) => x.name.toLowerCase() === want
+    || shortName(x.name).toLowerCase() === shortName(c.lora).toLowerCase()
+    || String(x.alias || '').toLowerCase() === want) || null;
+}
+
+async function hxApplyChar(c) {
+  const l = hxFindLora(c);
+  if (l) {
+    if (!S.st.loras.some((x) => x.name === l.name)) {
+      S.st.loras.push({ name: l.name, weight: 0.85 });
+      renderLoraChips(); persist();
+    }
+  } else {
+    toast('No encontré el LoRA de ' + c.name, 'err');
+  }
+  if (c.trigger) addToPrompt(c.trigger);
+  const m = hxModelForBase(c.base);
+  if (m && m.title !== S.model) {
+    await setCheckpoint(m.title);
+  } else if (!m && !['sdxl', ''].includes(String(c.base).toLowerCase())) {
+    toast('No hay checkpoint ' + c.base + ': sigue el actual', '');
+  }
+  HX.cur = c;
+  hxRenderCurrent();
+  toast('Personaje: ' + c.name + (l ? ' + ' + shortName(loraLabel(l.name)) : ''), 'ok');
+}
+
+function hxRenderCurrent() {
+  const box = $('#hx-char-current');
+  if (!box) return;
+  const c = HX.cur;
+  if (!c) { box.textContent = 'Ninguno'; return; }
+  box.innerHTML = '<b>' + esc(c.name) + '</b> · ' + esc(c.group) + ' · ' + esc(c.base)
+    + (c.trigger ? '<div class="sub file">' + esc(c.trigger) + '</div>' : '')
+    + (c.present ? '' : '<div class="sub" style="color:#e0a">LoRA no encontrado en models/Lora</div>');
+}
+
+function hxInjectBlock() {
+  const loraBlock = $('#lora-chips')?.closest('.block');
+  if (!loraBlock || $('#hx-char-block')) return;
+  const block = el('div', 'block');
+  block.id = 'hx-char-block';
+  block.innerHTML = `
+    <div class="block-head">
+      <span class="label">Personaje</span>
+      <span style="display:flex;gap:10px;align-items:center">
+        <button class="link-btn" id="hx-char-clear" type="button">Limpiar</button>
+        <button class="link-btn" id="hx-char-open" type="button">Elegir</button>
+      </span>
+    </div>
+    <div id="hx-char-current" class="muted">Ninguno</div>`;
+  loraBlock.before(block);
+  $('#hx-char-open').onclick = () => hxOpenChars();
+  $('#hx-char-clear').onclick = () => { HX.cur = null; hxRenderCurrent(); };
+}
+
+function hxOpenChars() {
+  let m = $('#hx-chars');
+  if (!m) {
+    m = el('div', 'modal');
+    m.id = 'hx-chars';
+    document.body.append(m);
+    m.innerHTML = `
+      <div class="modal-box wide">
+        <div class="modal-head">
+          <strong id="hx-chars-title">Personajes</strong>
+          <button class="icon-btn" id="hx-chars-x" type="button" title="Cerrar">✕</button>
+        </div>
+        <div class="modal-body">
+          <input type="search" id="hx-chars-q" placeholder="Buscar personaje, grupo o base…">
+          <div id="hx-chars-groups" style="display:flex;flex-wrap:wrap;gap:6px;margin:10px 0"></div>
+          <div id="hx-chars-grid" class="card-grid"></div>
+        </div>
+      </div>`;
+    $('#hx-chars-x').onclick = () => { m.hidden = true; };
+    $('#hx-chars-q').oninput = (e) => { HX.q = e.target.value; hxRenderChars(); };
+    m.addEventListener('click', (e) => { if (e.target === m) m.hidden = true; });
+  }
+  m.hidden = false;
+  hxRenderChars();
+}
+
+function hxRenderChars() {
+  const groups = ['Todos', ...Array.from(new Set(HX.chars.map((c) => c.group)))];
+  const gbox = $('#hx-chars-groups');
+  if (gbox) {
+    gbox.innerHTML = '';
+    groups.forEach((g) => {
+      const b = el('button', 'chip' + (HX.group === g ? ' active' : ''), esc(g));
+      b.type = 'button';
+      b.onclick = () => { HX.group = g; hxRenderChars(); };
+      gbox.append(b);
+    });
+  }
+  const grid = $('#hx-chars-grid');
+  if (!grid) return;
+  grid.innerHTML = '';
+  const q = HX.q.toLowerCase();
+  const list = HX.chars.filter((c) => (HX.group === 'Todos' || c.group === HX.group)
+    && (!q || (c.name + ' ' + c.group + ' ' + c.base + ' ' + c.trigger).toLowerCase().includes(q)));
+  if (!list.length) {
+    grid.append(el('div', 'muted', HX.loaded ? 'Sin resultados.' : 'Cargando personajes…'));
+    return;
+  }
+  list.forEach((c) => {
+    const card = el('button', 'chip');
+    card.type = 'button';
+    card.style.cssText = 'text-align:left;padding:9px 12px;line-height:1.35';
+    card.innerHTML = '<b>' + esc(c.name) + '</b><br><span class="sub file">' + esc(c.group) + ' · ' + esc(c.base)
+      + (c.present ? '' : ' · sin LoRA') + '</span>';
+    card.onclick = async () => {
+      $('#hx-chars').hidden = true;
+      await hxApplyChar(c);
+    };
+    grid.append(card);
+  });
+}
+
+/** Ficha de un LoRA: palabras clave, trigger y botones para insertarlo en el prompt. */
+async function hxLoraInfo(name) {
+  let info = HX.infoCache[name];
+  if (!info) {
+    try {
+      info = await api('/studio/api/lora-info?name=' + encodeURIComponent(name));
+      HX.infoCache[name] = info;
+    } catch (e) {
+      toast('Sin info de ' + name + ': ' + e.message, 'err');
+      return;
+    }
+  }
+  const active = S.st.loras.some((x) => x.name === info.name);
+  let m = $('#hx-lora');
+  if (!m) {
+    m = el('div', 'modal');
+    m.id = 'hx-lora';
+    document.body.append(m);
+    m.addEventListener('click', (e) => { if (e.target === m) m.hidden = true; });
+  }
+  m.hidden = false;
+
+  const chips = (arr, onclick, title) => {
+    const box = el('div', '');
+    box.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;margin:8px 0';
+    arr.forEach((t) => {
+      const b = el('button', 'chip', esc(t));
+      b.type = 'button';
+      if (title) b.title = title;
+      b.onclick = () => onclick(t);
+      box.append(b);
+    });
+    return box;
+  };
+
+  const trig = String(info.trigger || '').toLowerCase();
+  const tags = (info.tags || []).map((t) => t.tag).filter((t) => String(t).toLowerCase() !== trig);
+  const top = tags.slice(0, 24);
+  const body = el('div', 'modal-body');
+  body.innerHTML = `
+    <div style="display:flex;gap:12px;align-items:flex-start">
+      <div id="hx-lora-cover" style="width:96px;flex:0 0 96px"></div>
+      <div style="flex:1;min-width:0">
+        <div style="font-size:15px;font-weight:600">${esc(shortName(info.label || info.name))}</div>
+        <div class="sub file">${esc(info.name)}</div>
+        <div class="sub" style="margin-top:4px">${info.base ? 'Base: ' + esc(info.base) : ''}${info.character ? ' · Personaje: ' + esc(info.character) : ''}</div>
+      </div>
+    </div>`;
+
+  const SRC_LABEL = { metadata: 'metadata del archivo', curado: 'búsqueda en línea', titulo: 'título del entrenamiento', archivo: 'nombre del archivo', none: 'sin datos' };
+  const srcLine = el('div', 'sub', 'Origen de las palabras: ' + (SRC_LABEL[info.source] || info.source || '—'));
+  body.append(srcLine);
+  if (info.links && info.links.length) {
+    const a = el('a', 'link-btn', 'ver fuente');
+    a.href = info.links[0]; a.target = '_blank'; a.rel = 'noopener';
+    srcLine.append(document.createTextNode(' · '), a);
+  }
+
+  if (info.trigger) {
+    body.append(el('div', 'label', 'Trigger del personaje'));
+    body.append(chips([info.trigger], (t) => { addToPrompt(t); toast('Agregado al prompt', 'ok'); }, 'Insertar en el prompt'));
+  }
+
+  if (top.length) {
+    body.append(el('div', 'label', 'Palabras clave del entrenamiento'));
+    body.append(chips(top, (t) => { addToPrompt(t); toast('Agregado: ' + t, 'ok'); }, 'Insertar en el prompt'));
+  } else {
+    body.append(el('div', 'muted', 'Este LoRA no trae ss_tag_frequency (metadata de entrenamiento). Probá con el trigger o buscá el modelo en Civitai.'));
+  }
+
+  const actions = el('div', '');
+  actions.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;margin-top:14px';
+
+  const bToggle = el('button', 'chip' + (active ? ' active' : ''), active ? 'Quitar LoRA' : 'Agregar LoRA');
+  bToggle.type = 'button';
+  bToggle.onclick = () => {
+    toggleLora(info.name, !S.st.loras.some((x) => x.name === info.name));
+    m.hidden = true;
+    toast(active ? 'LoRA quitada' : 'LoRA agregada', 'ok');
+  };
+  actions.append(bToggle);
+
+  const bTag = el('button', 'chip', 'Insertar tag &lt;lora:…&gt;');
+  bTag.type = 'button';
+  bTag.title = 'Escribe el tag en el prompt (si además está la chip activa, se duplica)';
+  bTag.onclick = () => {
+    addToPrompt('<lora:' + info.name + ':0.85>');
+    toast('Tag insertado en el prompt', 'ok');
+  };
+  actions.append(bTag);
+
+  if (info.civitai) {
+    const a = el('a', 'chip', 'Buscar en Civitai');
+    a.href = info.civitai;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.style.textDecoration = 'none';
+    actions.append(a);
+  }
+
+  const bCopy = el('button', 'chip', 'Copiar palabras');
+  bCopy.type = 'button';
+  bCopy.onclick = async () => {
+    try { await navigator.clipboard.writeText(top.join(', ')); toast('Copiado', 'ok'); }
+    catch { toast('No se pudo copiar', 'err'); }
+  };
+  if (top.length) actions.append(bCopy);
+
+  const bDel = el('button', 'chip', 'Eliminar…');
+  bDel.type = 'button';
+  bDel.title = 'Borra el archivo .safetensors del disco (pide confirmación)';
+  bDel.style.cssText = 'color:#ff6b6b;border-color:#ff6b6b66';
+  bDel.onclick = () => hxConfirmDelete(info);
+  actions.append(bDel);
+
+  body.append(actions);
+
+  m.innerHTML = '';
+  const box = el('div', 'modal-box wide');
+  const head = el('div', 'modal-head');
+  head.innerHTML = '<strong>Palabras clave del LoRA</strong>';
+  const x = el('button', 'icon-btn', '✕');
+  x.type = 'button';
+  x.title = 'Cerrar';
+  x.onclick = () => { m.hidden = true; };
+  head.append(x);
+  box.append(head, body);
+  m.append(box);
+
+  try {
+    const cover = coverEl('thumb', 'lora', info.name);
+    $('#hx-lora-cover', m).append(cover);
+  } catch { /* sin cover */ }
+}
+
+/* arranque del agregado */
+setTimeout(async () => {
+  hxInjectBlock();
+  await hxLoadChars();
+  await hxLoadTags();
+  if (!$('#hx-char-block')) hxInjectBlock();
+}, 400);
+
+/* --- palabras clave para todos los chips/cards: metadata -> curado -> titulo -> archivo --- */
+HX.tags = {};
+async function hxLoadTags() {
+  try {
+    const r = await api('/studio/api/lora-tags');
+    HX.tags = r.loras || {};
+  } catch (e) {
+    console.warn('[hermes] lora-tags:', e.message);
+  }
+  try { renderLoraChips(); renderLoraGrid($('#lora-grid-page'), $('#lora-search-page').value); } catch (e) { /* vista no montada */ }
+}
+const _hxLoraTriggersBase = loraTriggers;
+loraTriggers = function (l) {
+  const base = _hxLoraTriggersBase(l) || [];
+  if (base.length) return base;
+  const t = (HX.tags[l.name] && HX.tags[l.name].tags) || [];
+  return t.slice(0, 6);
+};
+
+/* --- borrar una LoRA del disco (con confirmación) --- */
+function hxConfirmDelete(info) {
+  let m = document.getElementById('hx-del');
+  if (m) m.remove();
+  m = el('div', 'modal');
+  m.id = 'hx-del';
+  document.body.append(m);
+  m.addEventListener('click', (e) => { if (e.target === m) m.remove(); });
+
+  const box = el('div', 'modal-box small');
+  const head = el('div', 'modal-head');
+  head.innerHTML = '<strong>Eliminar LoRA</strong>';
+  const x = el('button', 'icon-btn', '✕');
+  x.type = 'button';
+  x.onclick = () => m.remove();
+  head.append(x);
+
+  const body = el('div', 'modal-body');
+  body.innerHTML = `
+    <p style="margin:0 0 10px;font-size:13px">Se va a borrar el archivo del disco. No se puede deshacer.</p>
+    <div class="sub" style="font-size:12px;word-break:break-all">${esc(info.file || info.name)}</div>`;
+
+  const row = el('div', '');
+  row.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;margin-top:16px';
+  const cancel = el('button', 'chip', 'Cancelar');
+  cancel.type = 'button';
+  cancel.onclick = () => m.remove();
+  const go = el('button', 'chip', 'Eliminar definitivamente');
+  go.type = 'button';
+  go.style.cssText = 'background:#ff6b6b;color:#14060a;border-color:#ff6b6b';
+  go.onclick = async () => {
+    go.disabled = true;
+    go.textContent = 'Eliminando…';
+    try {
+      await api('/studio/api/delete-lora', { name: info.name, confirm: true });
+      delete HX.infoCache[info.name];
+      delete HX.tags[info.name];
+      const lora = document.getElementById('hx-lora');
+      if (lora) lora.hidden = true;
+      m.remove();
+      toast('LoRA eliminada: ' + shortName(info.name), 'ok');
+      await loadServer();
+      try { renderLoraChips(); renderModelsPage(); } catch (e) { /* vista no montada */ }
+    } catch (e) {
+      go.disabled = false;
+      go.textContent = 'Eliminar definitivamente';
+      toast('No se pudo eliminar: ' + e.message, 'err');
+    }
+  };
+  row.append(cancel, go);
+  body.append(row);
+
+  box.append(head, body);
+  m.append(box);
+}
+
+/* la pestaña "Clásica" del sidebar ahora apunta a /classic (la raíz es el Studio) */
+document.querySelectorAll('a.nav-btn[href="/"]').forEach((a) => {
+  a.href = '/classic';
+  a.title = 'Abrir la UI clásica (Gradio)';
+});
+
+/* al refrescar modelos/LoRAs desde la UI, recargar tambien las palabras clave */
+(function hxHookRefresh() {
+  const btn = document.getElementById('refresh-models');
+  if (!btn) return;
+  const orig = btn.onclick;
+  btn.onclick = async (e) => {
+    if (orig) await orig.call(btn, e);
+    await hxLoadTags();
+    HX.infoCache = {};
+  };
 })();

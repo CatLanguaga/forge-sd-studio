@@ -26,9 +26,12 @@ Generation itself goes through the official /sdapi/v1/* API (requires --api).
 """
 
 import base64
+import inspect
 import io
 import json
 import os
+import re
+import struct
 import subprocess
 import sys
 import threading
@@ -39,6 +42,7 @@ from urllib.parse import quote
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.routing import Mount, Route
 from pydantic import BaseModel
 
 from modules import script_callbacks, sd_models, shared
@@ -50,6 +54,10 @@ LORA_NAMES_FILE = os.path.join(EXT_DIR, "lora_names.json")  # display names only
 RELAUNCH_SCRIPT = os.path.join(EXT_DIR, "relaunch.py")
 RELAUNCH_JOB = os.path.join(EXT_DIR, "relaunch_job.json")
 SERVER_LOG = os.path.join(EXT_DIR, "server.log")  # output of servers started by a checkpoint switch
+CHARACTERS_CANDIDATES = [
+    os.path.join(EXT_DIR, "characters.json"),
+    os.path.join(os.path.dirname(os.path.dirname(EXT_DIR)), "extras", "gen", "characters.json"),
+]
 PREVIEW_EXTS = [".preview.png", ".preview.jpg", ".preview.jpeg", ".preview.webp", ".png", ".jpg", ".jpeg", ".webp"]
 
 _presets_lock = threading.Lock()
@@ -305,7 +313,250 @@ def _latest_video(after: float):
 
 # ---------------------------------------------------------------- routes
 
+
+# ---------------------------------------------------------------- personajes / palabras clave
+
+def _characters_path():
+    for cand in CHARACTERS_CANDIDATES:
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _characters_data():
+    path = _characters_path()
+    if not path:
+        return {}, None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return (data if isinstance(data, dict) else {}), path
+    except Exception as exc:
+        print(f"[sd-studio] characters.json ilegible: {exc}", flush=True)
+        return {}, path
+
+
+def _lora_index():
+    """{basename sin extension: nombre real para <lora:...>}"""
+    out = {}
+    for name, path in _lora_files().items():
+        out.setdefault(os.path.splitext(os.path.basename(path))[0], name)
+    return out
+
+
+def _networks():
+    try:
+        import networks
+        return networks
+    except Exception:
+        return None
+
+
+def _st_metadata(path):
+    """__metadata__ del safetensors, leido del encabezado. {} si no se puede."""
+    try:
+        with open(path, "rb") as f:
+            n = struct.unpack("<Q", f.read(8))[0]
+            if n <= 0 or n > 50_000_000:
+                return {}
+            return json.loads(f.read(n).decode("utf-8")).get("__metadata__") or {}
+    except Exception:
+        return {}
+
+
+def _curated():
+    path = os.path.join(EXT_DIR, "lora_triggers.json")
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _curated_for(stem: str):
+    cur = _curated()
+    return cur.get(stem) or cur.get(stem.lower())
+
+
+def _tag_counts(raw):
+    """ss_tag_frequency -> [{'tag','count'}] ordenado."""
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return []
+    counts = {}
+    if isinstance(raw, dict):
+        for group in raw.values():
+            if not isinstance(group, dict):
+                continue
+            for tag, n in group.items():
+                t = str(tag).strip()
+                if not t:
+                    continue
+                try:
+                    counts[t] = counts.get(t, 0) + int(n)
+                except Exception:
+                    counts[t] = counts.get(t, 0) + 1
+    return [{"tag": t, "count": c} for t, c in sorted(counts.items(), key=lambda kv: -kv[1])]
+
+
+def _title_tag(raw: str):
+    """`c_yunli (honkai star rail)_nbe11_xl` -> `yunli (honkai star rail)`."""
+    t = str(raw or "").strip()
+    if not t or t.lower().startswith("training_"):
+        return ""
+    t = re.sub(r"^[a-z]{1,2}_", "", t)
+    t = re.sub(r"_(?:nbe|xl|anima|il|v\d)[^ (]*$", "", t, flags=re.I)
+    t = t.replace("_", " ")
+    t = re.sub(r"\s+", " ", t).strip(" -_,")
+    return t
+
+
+def _filename_tag(stem: str):
+    """`Robertlu1021_perlica_(arknights)_v2.0_epoch_10` -> `perlica (arknights)`."""
+    s = re.sub(r"^[A-Za-z]+\d+_", "", stem)
+    s = re.sub(r"_v\d+(\.\d+)?(_epoch_\d+)?$", "", s, flags=re.I)
+    s = re.sub(r"_epoch_\d+$", "", s, flags=re.I)
+    s = s.replace("_", " ").strip(" -_,")
+    s = re.sub(r"\s+", " ", s)
+    if "(" in s or len(s.split()) >= 2:
+        return s
+    return ""
+
+
+def _resolve_net(name: str):
+    nets = _networks()
+    if nets is None:
+        return None
+    net = nets.available_networks.get(name)
+    if net is None:
+        for cand in nets.available_networks.values():
+            if cand.alias == name or os.path.splitext(os.path.basename(cand.filename))[0] == name:
+                net = cand
+                break
+    return net
+
+
+def _lora_payload(net):
+    stem = os.path.splitext(os.path.basename(net.filename))[0]
+    md_net = getattr(net, "metadata", None) or {}
+    md_file = _st_metadata(net.filename)
+    md = {**md_net, **md_file}  # el archivo manda sobre lo que cachea el backend
+
+    tags = [t for t in _tag_counts(md.get("ss_tag_frequency") or md.get("ss_tag_frequency_") or md.get("tag_frequency")) if t["tag"]][:60]
+    origen = "metadata" if tags else ""
+    extra_links = []
+
+    chars, _ = _characters_data()
+    trigger, cname = "", ""
+    for key, c in chars.items():
+        if not isinstance(c, dict):
+            continue
+        alias = os.path.splitext(os.path.basename(str(c.get("file", ""))))[0]
+        if alias and (alias == stem or c.get("alias") == net.name):
+            trigger = str(c.get("trigger") or "")
+            cname = str(c.get("name") or key)
+            break
+
+    if not tags:
+        cur = _curated_for(stem)
+        if cur:
+            tags = [{"tag": str(t), "count": 0} for t in (cur.get("tags") or []) if str(t).strip()]
+            trigger = trigger or str(cur.get("trigger") or "")
+            origen = "curado"
+            if cur.get("source"):
+                extra_links.append(str(cur["source"]))
+
+    if not tags:
+        tt = _title_tag(md.get("modelspec.title"))
+        if tt:
+            tags = [{"tag": tt, "count": 0}]
+            trigger = trigger or tt
+            origen = "titulo"
+
+    if not tags:
+        ft = _filename_tag(stem)
+        if ft:
+            tags = [{"tag": ft, "count": 0}]
+            trigger = trigger or ft
+            origen = "archivo"
+
+    if trigger and not any(t["tag"].lower() == trigger.lower() for t in tags):
+        tags.insert(0, {"tag": trigger, "count": 0})
+
+    base = md.get("ss_base_model_version") or md.get("modelspec.architecture") or ""
+    desc = str(md.get("modelspec.description") or "")[:400]
+    return {
+        "name": net.name,
+        "alias": getattr(net, "alias", "") or "",
+        "label": getattr(net, "alias", "") or net.name,
+        "file": net.filename,
+        "base": base,
+        "description": desc,
+        "character": cname,
+        "trigger": trigger,
+        "tags": tags,
+        "has_meta": bool(tags),
+        "source": origen or "none",
+        "links": extra_links,
+        "civitai": "https://civitai.com/search/models?query=" + net.name.replace("_", "+"),
+    }
+
+
+def _lora_info_payload(name: str):
+    net = _resolve_net(name)
+    if net is None:
+        raise HTTPException(404, "LoRA no encontrada")
+    return _lora_payload(net)
+
+
+class _ClassicProxy:
+    """Sirve la UI clasica (Gradio) bajo /classic.
+
+    Starlette deja el path completo y marca root_path: hay que sacar el prefijo aca y
+    limpiar root_path para que Gradio resuelva /config, /queue/* y /assets/* en la raiz.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") in ("http", "websocket"):
+            scope = dict(scope)
+            raw = scope.get("path") or ""
+            prefix = scope.get("root_path") or "/classic"
+            path = raw[len(prefix):] if prefix and raw.startswith(prefix) else raw
+            scope["path"] = path or "/"
+            scope["raw_path"] = scope["path"].encode()
+            scope["root_path"] = ""
+            scope["hermes_classic"] = True
+        await self.app.router(scope, receive, send)
+
+
 def on_app_started(_demo, app: FastAPI):
+    _orig_root = None
+    for _r in app.router.routes:
+        if getattr(_r, "path", None) == "/" and "GET" in (getattr(_r, "methods", None) or ()):
+            _orig_root = getattr(_r, "endpoint", None)
+            break
+
+    async def _hermes_root(request: Request):
+        """En / manda al Studio. Si la request viene del proxy /classic, sirve la UI clasica."""
+        if request.scope.get("hermes_classic") and _orig_root is not None:
+            result = _orig_root(request)
+            if inspect.isawaitable(result):
+                result = await result
+            return result
+        return RedirectResponse("/studio/", status_code=307)
+
+    app.router.routes.insert(0, Mount("/classic", app=_ClassicProxy(app)))
+    app.router.routes.insert(0, Route("/", endpoint=_hermes_root))
     @app.get("/studio", include_in_schema=False)
     async def studio_root():
         return RedirectResponse("/studio/")
@@ -453,6 +704,109 @@ def on_app_started(_demo, app: FastAPI):
         return FileResponse(path, media_type=media, headers={"Cache-Control": "no-store", "X-Video-Name": quote(os.path.basename(path))})
 
     # static last, so the /studio/api/* routes above take priority
+    class DeleteLoraBody(BaseModel):
+        name: str
+        confirm: bool = False
+
+    @app.get("/studio/api/characters")
+    async def list_characters():
+        """Biblioteca de personajes (extras/gen/characters.json) con el LoRA real resuelto."""
+        chars, path = _characters_data()
+        index = _lora_index()
+        items = []
+        for key, c in chars.items():
+            if not isinstance(c, dict):
+                continue
+            alias = str(c.get("alias") or "")
+            base_name = os.path.splitext(os.path.basename(str(c.get("file", ""))))[0]
+            lora_name = index.get(base_name) or index.get(alias) or ""
+            items.append({
+                "key": key,
+                "name": str(c.get("name") or key),
+                "group": str(c.get("group") or "Otros"),
+                "base": str(c.get("base") or ""),
+                "trigger": str(c.get("trigger") or ""),
+                "rank": str(c.get("rank") or ""),
+                "images": str(c.get("images") or ""),
+                "file": str(c.get("file") or ""),
+                "lora": lora_name or alias,
+                "present": bool(lora_name),
+            })
+        items.sort(key=lambda x: (x["group"], x["name"].lower()))
+        return {"characters": items, "source": path, "count": len(items)}
+
+    @app.get("/studio/api/lora-tags")
+    async def all_lora_tags():
+        """Palabras clave de todas las LoRAs (metadata -> curado -> titulo -> nombre)."""
+        nets = _networks()
+        if nets is None:
+            return {"loras": {}}
+        out = {}
+        for net in list(nets.available_networks.values()):
+            try:
+                info = _lora_payload(net)
+                out[net.name] = {"trigger": info["trigger"], "tags": [t["tag"] for t in info["tags"]],
+                                 "source": info["source"], "link": info["links"][:1]}
+            except Exception:
+                continue
+        return {"loras": out}
+
+    @app.get("/studio/api/lora-info")
+    async def lora_info(name: str):
+        return _lora_info_payload(name)
+
+    @app.post("/studio/api/delete-lora")
+    async def delete_lora(body: DeleteLoraBody):
+        """Borra el .safetensors de una LoRA (y sus previews). Exige confirm=true."""
+        if not body.confirm:
+            raise HTTPException(400, "falta confirm=true")
+        path = _lora_files().get(body.name)
+        if not path:
+            raise HTTPException(404, "LoRA no encontrada")
+
+        roots = []
+        try:
+            from modules.paths import models_path
+            roots.append(os.path.join(models_path, "Lora"))
+        except Exception:
+            pass
+        for attr in ("lora_dir", "lora_dirs"):
+            val = getattr(shared.cmd_opts, attr, None)
+            if isinstance(val, str):
+                roots.append(val)
+            elif isinstance(val, (list, tuple)):
+                roots.extend(str(v) for v in val)
+        real = os.path.realpath(path)
+        allowed = any(real.lower().startswith(os.path.realpath(r).lower() + os.sep) for r in roots if r)
+        if not allowed or not real.lower().endswith(".safetensors"):
+            raise HTTPException(400, "ruta fuera de models/Lora o extension no permitida")
+
+        borrados = []
+        try:
+            os.remove(real)
+            borrados.append(real)
+        except Exception as exc:
+            raise HTTPException(500, f"no se pudo borrar: {exc}")
+
+        base = os.path.splitext(real)[0]
+        for ext in PREVIEW_EXTS:
+            sib = base + ext
+            if os.path.isfile(sib) and not sib.lower().endswith(".safetensors"):
+                try:
+                    os.remove(sib)
+                    borrados.append(sib)
+                except Exception:
+                    pass
+
+        try:
+            import networks
+            networks.list_available_networks()
+        except Exception:
+            pass
+
+        print(f"[sd-studio] LoRA eliminada: {real}", flush=True)
+        return {"ok": True, "deleted": borrados, "name": body.name}
+
     app.mount("/studio", StaticFiles(directory=STATIC_DIR, html=True), name="sd-studio")
 
 
