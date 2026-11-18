@@ -672,9 +672,45 @@ function fullPrompt(st) {
   const tags = st.loras.filter((l) => l.weight !== 0).map((l) => `<lora:${l.name}:${l.weight}>`).join(' ');
   return [st.prompt.trim(), tags].filter(Boolean).join(' ');
 }
+/**
+ * Scheduler for passes that start from an existing image (ADetailer, hires fix, img2img).
+ * Linear Quadratic keeps sigma near its maximum for the first half of the steps, and partial
+ * passes run only the tail of the schedule: denoise 0.4 starts at sigma ~13.5 (Karras: ~0.6).
+ * The area is redrawn from almost pure noise, which pastes noise or a miniature of the whole
+ * scene over faces and hands. Those passes use Karras; the first txt2img pass is not affected.
+ * @param {string} name  scheduler selected by the user
+ * @returns {string} scheduler that is safe for a partial denoise
+ */
+function partialScheduler(name) { return name === 'Linear Quadratic' ? 'Karras' : name; }
+/**
+ * ADetailer units for the face and hand passes.
+ * The hand unit must not inherit the image prompt: an empty ad_prompt makes ADetailer reuse the
+ * full prompt (character LoRAs included), and the small hand crop is enlarged to the full canvas,
+ * so the model draws a miniature of the character inside the hand. It gets its own prompt, a fixed
+ * inpaint size and a lower denoise. "[PROMPT]" in the negative expands to the user's negative prompt.
+ * @param {boolean} skipImg2img  skip the img2img pass and run only ADetailer
+ * @param {object} [st]  settings snapshot
+ * @returns {object} alwayson_scripts entry for ADetailer
+ */
 function adArgs(skipImg2img, st = S.st) {
-  const unit = (model) => ({ ad_model: model, ad_denoising_strength: st.adDenoise ?? 0.4, ad_confidence: st.adConfidence ?? 0.3 });
-  return { ADetailer: { args: [true, !!skipImg2img, unit('face_yolov8n.pt'), unit('hand_yolov8n.pt')] } };
+  const scheduler = partialScheduler(st.scheduler);
+  const denoise = st.adDenoise ?? 0.4;
+  const confidence = st.adConfidence ?? 0.3;
+  // ADetailer inherits the job's scheduler unless ad_use_sampler is on (it then needs the sampler too).
+  const schedulerArgs = scheduler !== st.scheduler ? { ad_use_sampler: true, ad_sampler: st.sampler, ad_scheduler: scheduler } : {};
+  const unit = (model) => ({ ad_model: model, ad_denoising_strength: denoise, ad_confidence: confidence, ...schedulerArgs });
+  const handUnit = {
+    ...unit('hand_yolov8n.pt'),
+    ad_prompt: 'detailed hand, five fingers, detailed fingers, correct hand anatomy',
+    ad_negative_prompt: '[PROMPT], 1girl, 1boy, person, face, head, body, miniature, chibi, extra fingers, fused fingers',
+    ad_denoising_strength: Math.min(denoise, 0.3),
+    ad_confidence: Math.max(confidence, 0.4),
+    ad_inpaint_only_masked_padding: 64,
+    ad_use_inpaint_width_height: true,
+    ad_inpaint_width: 768,
+    ad_inpaint_height: 768,
+  };
+  return { ADetailer: { args: [true, !!skipImg2img, unit('face_yolov8n.pt'), handUnit] } };
 }
 /** Fields shared by txt2img and img2img: prompt, sampling, seeds, ADetailer. */
 function commonPayload(st) {
@@ -744,14 +780,14 @@ function withControlNet(p, st, route) {
 /** @param {string} [route]  poseRoute() taken when the job was queued ('none' = no ControlNet) */
 function img2imgPayload(st, route = 'none') {
   const [w, h] = baseSize(st);
-  const p = { ...commonPayload(st), init_images: [S.base.dataURL], denoising_strength: st.baseDenoise, width: w, height: h, resize_mode: +st.baseFit || 1 };
+  const p = { ...commonPayload(st), scheduler: partialScheduler(st.scheduler), init_images: [S.base.dataURL], denoising_strength: st.baseDenoise, width: w, height: h, resize_mode: +st.baseFit || 1 };
   return withControlNet(p, st, route);
 }
 /** @param {string} [route]  poseRoute() taken when the job was queued ('none' = no ControlNet) */
 function txt2imgPayload(st, route = 'none') {
   const p = { ...commonPayload(st), width: st.width, height: st.height };
   withControlNet(p, st, route);
-  if (st.hires) Object.assign(p, { enable_hr: true, hr_scale: st.hrScale, hr_upscaler: st.hrUpscaler || S.ultra, denoising_strength: st.hrDenoise, hr_second_pass_steps: st.hrSteps });
+  if (st.hires) Object.assign(p, { enable_hr: true, hr_scale: st.hrScale, hr_upscaler: st.hrUpscaler || S.ultra, denoising_strength: st.hrDenoise, hr_second_pass_steps: st.hrSteps, hr_scheduler: partialScheduler(st.scheduler) });
   // Forge Neo bug: via API hr_additional_modules defaults to None and the hires pass crashes
   // ("'NoneType' object is not iterable" in main_entry.modules_change). Ask for the same VAE/TE.
   // Neo also defaults hr_cfg to 1.0 (hires pass ignores the negative prompt); reForge reuses cfg_scale.
@@ -1005,7 +1041,7 @@ async function improve(r, mode) {
   if (!S.apiOk) { toast('Sin conexión con la API.', 'err'); return; }
   const src = await blobToDataURL(r.blob);
   const st = { ...DEFAULTS, ...(r.params || {}) };
-  const base = { prompt: fullPrompt(st), negative_prompt: st.negative, sampler_name: st.sampler, scheduler: st.scheduler, cfg_scale: st.cfg, init_images: [src], save_images: true, send_images: true, override_settings: { CLIP_stop_at_last_layers: st.clip, sd_vae: vaeOverride(resolveVae(r.vae || st.vae) || S.st.vae) } };
+  const base = { prompt: fullPrompt(st), negative_prompt: st.negative, sampler_name: st.sampler, scheduler: partialScheduler(st.scheduler), cfg_scale: st.cfg, init_images: [src], save_images: true, send_images: true, override_settings: { CLIP_stop_at_last_layers: st.clip, sd_vae: vaeOverride(resolveVae(r.vae || st.vae) || S.st.vae) } };
   let job;
   if (mode === 'upscale') {
     job = { kind: 'upscale', title: `${r.w}×${r.h} → ${r.w * 2}×${r.h * 2} (${S.ultra})`, count: 1, ar: r.w / r.h, st, parent: r.id,
@@ -2024,8 +2060,13 @@ async function hxLoraInfo(name) {
   };
 
   const trig = String(info.trigger || '').toLowerCase();
-  const tags = (info.tags || []).map((t) => t.tag).filter((t) => String(t).toLowerCase() !== trig);
-  const top = tags.slice(0, 24);
+  // kind: clave (lo que aporta la LoRA) / base (en ~todas las imagenes) / generico (apariencia del dataset)
+  const tagsOf = (kind) => (info.tags || [])
+    .filter((t) => (t.kind || 'clave') === kind && String(t.tag).toLowerCase() !== trig)
+    .map((t) => t.tag);
+  const top = tagsOf('clave').slice(0, 24);
+  const baseTags = tagsOf('base');
+  const genTags = tagsOf('generico');
   const body = el('div', 'modal-body');
   body.innerHTML = `
     <div style="display:flex;gap:12px;align-items:flex-start">
@@ -2051,9 +2092,29 @@ async function hxLoraInfo(name) {
     body.append(chips([info.trigger], (t) => { addToPrompt(t); toast('Agregado al prompt', 'ok'); }, 'Insertar en el prompt'));
   }
 
-  if (top.length) {
-    body.append(el('div', 'label', 'Palabras clave del entrenamiento'));
-    body.append(chips(top, (t) => { addToPrompt(t); toast('Agregado: ' + t, 'ok'); }, 'Insertar en el prompt'));
+  const addTag = (t) => { addToPrompt(t); toast('Agregado: ' + t, 'ok'); };
+  if (top.length || baseTags.length || genTags.length) {
+    if (top.length) {
+      body.append(el('div', 'label', 'Palabras clave del entrenamiento'));
+      body.append(chips(top, addTag, 'Insertar en el prompt'));
+    }
+    if (baseTags.length) {
+      const lb = el('div', 'label', 'Base (en casi todas las imágenes de entrenamiento)');
+      const all = el('button', 'link-btn', 'insertar todas');
+      all.type = 'button';
+      all.style.marginLeft = '8px';
+      all.onclick = () => { addToPrompt(baseTags.join(', ')); toast('Base agregada al prompt', 'ok'); };
+      lb.append(all);
+      body.append(lb);
+      body.append(chips(baseTags, addTag, 'Insertar en el prompt'));
+    }
+    if (genTags.length) {
+      const det = document.createElement('details');
+      det.style.marginTop = '6px';
+      det.innerHTML = '<summary class="sub" style="cursor:pointer">Apariencia del dataset (' + genTags.length + ')</summary>';
+      det.append(chips(genTags, addTag, 'Insertar en el prompt'));
+      body.append(det);
+    }
   } else {
     body.append(el('div', 'muted', 'Este LoRA no trae ss_tag_frequency (metadata de entrenamiento). Probá con el trigger o buscá el modelo en Civitai.'));
   }
@@ -2144,10 +2205,11 @@ async function hxLoadTags() {
 }
 const _hxLoraTriggersBase = loraTriggers;
 loraTriggers = function (l) {
-  const base = _hxLoraTriggersBase(l) || [];
-  if (base.length) return base;
-  const t = (HX.tags[l.name] && HX.tags[l.name].tags) || [];
-  return t.slice(0, 6);
+  // Prioriza lo del backend: viene clasificado (clave primero), no por frecuencia cruda.
+  const h = HX.tags[l.name];
+  const t = (h && h.tags) || [];
+  if (t.length) return (h.trigger ? [h.trigger] : []).concat(t.filter((x) => x !== h.trigger)).slice(0, 6);
+  return _hxLoraTriggersBase(l) || [];
 };
 
 /* --- borrar una LoRA del disco (con confirmación) --- */

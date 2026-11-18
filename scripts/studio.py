@@ -415,10 +415,57 @@ def _tag_counts(raw):
     return [{"tag": t, "count": c} for t, c in sorted(counts.items(), key=lambda kv: -kv[1])]
 
 
+# Tags de apariencia/encuadre que describen al dataset y no a lo que aporta la LoRA.
+_GENERIC_TAG_RE = re.compile(
+    r"(?:^|\s)(?:hair|eyes|bangs|breasts|background|ahoge|sidelocks|ponytail|twintails|braid|"
+    r"collarbone|navel|lips|eyelashes|teeth|signature|watermark|artist name|username|"
+    r"(?:solo|solo focus|1girl|1boy|2girls|multiple girls|looking at viewer))(?:$|\s)",
+    re.I,
+)
+
+
+def _classify_tags(tags, num_images=0):
+    """Ordena tags de ss_tag_frequency por utilidad y les pone `kind`.
+
+    - base:     presentes en >=95% de las imagenes (lo que el dataset siempre tuvo).
+    - clave:    el resto, salvo apariencia generica: lo que diferencia a la LoRA.
+    - generico: pelo/ojos/pechos/fondo, etc. Ruido del dataset.
+    Orden de salida: clave (max 40), base (max 20), generico (max 20), cada grupo por frecuencia.
+    `num_images` es ss_num_train_images; si falta, se usa el conteo maximo.
+    """
+    if not tags:
+        return tags
+    top = max(t["count"] for t in tags)
+    n = top
+    try:
+        ni = int(num_images or 0)
+        if top <= ni <= top * 1.05:  # solo si cuadra (con repeats ss_num_train_images se infla)
+            n = ni
+    except Exception:
+        pass
+    cut = n * 0.95 if n >= 5 else float("inf")
+    groups = {"clave": [], "base": [], "generico": []}
+    for t in tags:
+        if _GENERIC_TAG_RE.search(t["tag"]) and t["count"] < n:
+            kind = "generico"
+        elif t["count"] >= cut:
+            kind = "base"
+        elif _GENERIC_TAG_RE.search(t["tag"]):
+            kind = "generico"
+        else:
+            kind = "clave"
+        groups[kind].append({**t, "kind": kind})
+    # recorte por grupo: que muchas claves no dejen fuera la base
+    return groups["clave"][:40] + groups["base"][:20] + groups["generico"][:20]
+
+
 def _title_tag(raw: str):
     """`c_yunli (honkai star rail)_nbe11_xl` -> `yunli (honkai star rail)`."""
     t = str(raw or "").strip()
     if not t or t.lower().startswith("training_"):
+        return ""
+    # titulos por defecto de los entrenadores (kohya/OneTrainer): no dicen nada del modelo
+    if t.lower() in {"lora", "lycoris", "locon", "loha", "lokr", "model", "output", "last", "untitled", "my_lora", "network"}:
         return ""
     t = re.sub(r"^[a-z]{1,2}_", "", t)
     t = re.sub(r"_(?:nbe|xl|anima|il|v\d)[^ (]*$", "", t, flags=re.I)
@@ -432,7 +479,14 @@ def _filename_tag(stem: str):
     s = re.sub(r"^[A-Za-z]+\d+_", "", stem)
     s = re.sub(r"_v\d+(\.\d+)?(_epoch_\d+)?$", "", s, flags=re.I)
     s = re.sub(r"_epoch_\d+$", "", s, flags=re.I)
-    s = s.replace("_", " ").strip(" -_,")
+    # sufijos de modelo base / version (`venus_body_ILXL_v2` -> `venus_body`); se repite por si vienen encadenados
+    base_sfx = r"[_-](?:ilxl|il|xl|sdxl|sd15|sd1\.5|pony|pdxl|noob(?:ai)?|illustrious|nbe?\d*|v\d+(?:\.\d+)*|-?\d{6})$"
+    for _ in range(3):
+        s = re.sub(base_sfx, "", s, flags=re.I)
+    # tokens de version/base/dim en cualquier posicion (`ppw_v8_Illuv2stable_128` -> `ppw`)
+    noise = re.compile(r"^(?:v\d+(?:\.\d+)*\w*|\d+|illu\w*|ilxl|il|xl|sdxl|pony|pdxl|noob\w*|nbe?\d*)$", re.I)
+    s = " ".join(w for w in s.split("_") if w and not noise.match(w))
+    s = s.strip(" -_,")
     s = re.sub(r"\s+", " ", s)
     if "(" in s or len(s.split()) >= 2:
         return s
@@ -458,7 +512,8 @@ def _lora_payload(net):
     md_file = _st_metadata(net.filename)
     md = {**md_net, **md_file}  # el archivo manda sobre lo que cachea el backend
 
-    tags = [t for t in _tag_counts(md.get("ss_tag_frequency") or md.get("ss_tag_frequency_") or md.get("tag_frequency")) if t["tag"]][:60]
+    tags = [t for t in _tag_counts(md.get("ss_tag_frequency") or md.get("ss_tag_frequency_") or md.get("tag_frequency")) if t["tag"]]
+    tags = _classify_tags(tags, md.get("ss_num_train_images"))
     origen = "metadata" if tags else ""
     extra_links = []
 
