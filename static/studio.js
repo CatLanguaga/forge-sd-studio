@@ -752,19 +752,19 @@ function generate() {
   if (usesImg2img(st)) {
     const [w, h] = baseSize(st); const payload = img2imgPayload(st, route);
     const title = (route !== 'none' ? '[pose] ' : '') + (st.prompt || 'Imagen base');
-    enqueue({ kind: 'img2img', title, count: st.count, ar: w / h, st: { ...st, width: w, height: h, pose: route !== 'none' }, payload, exec: () => api('/sdapi/v1/img2img', payload) });
+    enqueue({ kind: 'img2img', title, count: st.count, ar: w / h, st: { ...st, width: w, height: h, pose: route !== 'none' }, payload, exec: (o) => api('/sdapi/v1/img2img', { ...payload, ...o }) });
     return;
   }
   if (route !== 'none') {
     // Payload is built now: S.pose / S.base may change while the job waits in the queue.
     [st.width, st.height] = poseSize(); const payload = txt2imgPayload(st, route);
     const title = (route === 'char' ? '[personaje+pose] ' : '[pose] ') + (st.prompt || 'Pose de referencia');
-    enqueue({ kind: 'txt2img', title, count: st.count, ar: st.width / st.height, st: { ...st, pose: true }, payload, exec: () => api('/sdapi/v1/txt2img', payload) });
+    enqueue({ kind: 'txt2img', title, count: st.count, ar: st.width / st.height, st: { ...st, pose: true }, payload, exec: (o) => api('/sdapi/v1/txt2img', { ...payload, ...o }) });
     return;
   }
   enqueue({
     kind: 'txt2img', title: st.prompt, count: st.count, ar: st.width / st.height, st,
-    exec: () => api('/sdapi/v1/txt2img', txt2imgPayload(st)),
+    exec: (o) => api('/sdapi/v1/txt2img', { ...txt2imgPayload(st), ...o }),
   });
 }
 
@@ -783,11 +783,25 @@ async function pump() {
   }
 }
 async function runJob(job) {
-  job.state = 'running'; updateTaskActions(job);
+  // "Otra vez" clones a finished job: clear the per-run flags it carries over.
+  job.state = 'running'; job.cancelled = false; job.split = false; job.cur = 0; updateTaskActions(job);
   const stop = startPolling(job);
   try {
     // A previous video job may have left the server on the Wan checkpoint + modules.
     if (job.kind !== 'video' && job.kind !== 'upscale') await ensureImageModel();
+    if (splitsPerImage(job)) {
+      const err = await runPerImage(job);
+      stop();
+      if (err && !job.records.length) throw err;
+      job.state = 'done';
+      fillTask(job);
+      if (err) {
+        const n = job.records.length;
+        $('.task-grid', job.card).after(el('div', 'task-error', esc(`Imagen ${n + 1} de ${job.count} falló: ${err.message}. Las ${n} anteriores quedaron guardadas.`)));
+        toast(`Falló la imagen ${n + 1}; se guardaron ${n}.`, 'err');
+      }
+      return;
+    }
     const res = await job.exec();
     stop();
     const recs = job.collect ? await job.collect(res) : await collectTxt2img(job, res);
@@ -801,6 +815,39 @@ async function runJob(job) {
   }
 }
 
+/**
+ * Multi-image txt2img/img2img jobs run as one request per image instead of one request with
+ * n_iter = count: with n_iter the API only answers when ALL images are done, so an OOM or a
+ * server crash on image 4 threw away images 1-3 from the Studio history (Neo had them on disk only).
+ * Jobs with their own collect() (video, upscale) and single-image jobs keep the one-request path.
+ */
+function splitsPerImage(job) {
+  return (job.kind === 'txt2img' || job.kind === 'img2img') && !job.collect && job.count > 1;
+}
+
+/**
+ * Generates job.count images one request at a time, storing each in history (IndexedDB) and in its
+ * task-card slot as soon as it arrives. Seeds follow A1111 batch semantics: fixed seed s -> s, s+1, ...
+ * (same for a fixed variation subseed); seed -1 stays random per image.
+ * @returns {Promise<Error|null>} the error that stopped the loop, or null. Images done before it stay in job.records.
+ */
+async function runPerImage(job) {
+  job.records = []; job.split = true;
+  const grid = $('.task-grid', job.card);
+  for (let i = 0; i < job.count && !job.cancelled; i++) {
+    job.cur = i;
+    const over = { n_iter: 1, seed: job.st.seed >= 0 ? job.st.seed + i : -1 };
+    if (job.st.subseedStrength > 0 && job.st.subseed >= 0) over.subseed = job.st.subseed + i;
+    try {
+      const recs = await collectTxt2img({ ...job, count: 1 }, await job.exec(over));
+      job.records.push(...recs);
+      // Swap this slot's placeholder for the finished image right away.
+      if (recs[0] && grid.children[i]) grid.children[i].replaceWith(thumb(recs[0], job.records));
+    } catch (e) { return e; }
+  }
+  return null;
+}
+
 function startPolling(job) {
   let alive = true;
   const bar = $('.progress > i', job.card);
@@ -809,10 +856,14 @@ function startPolling(job) {
       try {
         const p = await api('/sdapi/v1/progress?skip_current_image=false');
         if (!alive) break;
-        bar.style.width = Math.round((p.progress || 0) * 100) + '%';
+        // Per-image jobs: server progress covers only the current image, so add the finished ones.
+        const frac = job.split ? ((job.cur || 0) + (p.progress || 0)) / job.count : (p.progress || 0);
+        bar.style.width = Math.round(frac * 100) + '%';
         const idx = p.state?.job_no ?? 0;
         if (p.current_image) {
-          const slot = job.card.querySelectorAll('.placeholder')[Math.min(idx, job.count - 1)];
+          // Finished slots no longer have a placeholder, so the first remaining one is the current image.
+          const phs = job.card.querySelectorAll('.placeholder');
+          const slot = phs[Math.min(idx, phs.length - 1)];
           if (slot) { let im = $('img', slot); if (!im) { im = el('img'); slot.textContent = ''; slot.append(im); } im.src = toDataURL(p.current_image); }
         }
       } catch { /* transient */ }
@@ -870,7 +921,7 @@ function updateTaskActions(job) {
     if (job.kind === 'txt2img') btn('Otra vez', 'redo', () => {
       const st = { ...job.st, seed: -1 };
       // Pose jobs reuse their queued payload (pose/base images may have changed since) with a new seed.
-      const exec = job.payload ? () => api('/sdapi/v1/txt2img', { ...job.payload, seed: -1 }) : () => api('/sdapi/v1/txt2img', txt2imgPayload(st));
+      const exec = job.payload ? (o) => api('/sdapi/v1/txt2img', { ...job.payload, seed: -1, ...o }) : (o) => api('/sdapi/v1/txt2img', { ...txt2imgPayload(st), ...o });
       enqueue({ ...job, st, card: null, records: null, exec });
     }, 'Mismos ajustes, seeds nuevas');
   } else if (job.state === 'error' || job.state === 'cancelled') {
@@ -881,6 +932,7 @@ function cancelJob(job) {
   if (job.state === 'queued') {
     S.queue = S.queue.filter((j) => j !== job); job.state = 'cancelled'; job.card.remove(); setStatus();
   } else if (job.state === 'running') {
+    job.cancelled = true; // per-image jobs: don't start the next image
     api('/sdapi/v1/interrupt', {}).catch(() => {});
     toast('Cancelando… (se conserva lo ya generado)');
   }
