@@ -2215,3 +2215,30 @@ document.querySelectorAll('a.nav-btn[href="/"]').forEach((a) => {
     HX.infoCache = {};
   };
 })();
+
+/* --- boton Liberar memoria (descarga el modelo de RAM/VRAM) --- */
+(function hxFreeMemoryButton() {
+  const sidebar = document.querySelector('.sidebar');
+  if (!sidebar || document.getElementById('hx-free')) return;
+  const a = el('a', 'nav-btn');
+  a.id = 'hx-free';
+  a.href = '#';
+  a.title = 'Descarga el modelo de la RAM. La proxima generacion recarga (~15-30 s)';
+  a.innerHTML = '<span data-icon="spark"></span><small>Liberar</small>';
+  a.onclick = async (e) => {
+    e.preventDefault();
+    const msg = 'Liberar memoria? Se descarga el modelo de la RAM/VRAM y la proxima generacion tarda ~15-30 s mas en cargar.';
+    if (!confirm(msg)) return;
+    a.style.opacity = '0.4';
+    try {
+      const r = await api('/studio/api/free-memory', {});
+      toast(r && r.freed_mb > 0 ? ('Memoria liberada: ' + r.freed_mb + ' MB') : 'Memoria liberada', 'ok');
+    } catch (err) {
+      toast('No se pudo liberar: ' + err.message, 'err');
+    }
+    a.style.opacity = '';
+  };
+  const classic = sidebar.querySelector('a.nav-btn[href="/classic"], a.nav-btn[href="/"]');
+  if (classic) sidebar.insertBefore(a, classic); else sidebar.append(a);
+  if (typeof hydrateIcons === 'function') hydrateIcons();
+})();

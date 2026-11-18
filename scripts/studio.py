@@ -316,6 +316,15 @@ def _latest_video(after: float):
 
 # ---------------------------------------------------------------- personajes / palabras clave
 
+def _proc_mb():
+    """Memoria comprometida del proceso en MB (vms en Windows). -1 si no se puede."""
+    try:
+        import psutil
+        return int(psutil.Process(os.getpid()).memory_info().vms / 1048576)
+    except Exception:
+        return -1
+
+
 def _characters_path():
     for cand in CHARACTERS_CANDIDATES:
         if os.path.isfile(cand):
@@ -806,6 +815,29 @@ def on_app_started(_demo, app: FastAPI):
 
         print(f"[sd-studio] LoRA eliminada: {real}", flush=True)
         return {"ok": True, "deleted": borrados, "name": body.name}
+
+    @app.post("/studio/api/free-memory")
+    async def free_memory():
+        """Descarga el modelo de RAM/VRAM. La proxima generacion lo recarga (~15-30 s)."""
+        import gc
+        before = _proc_mb()
+        try:
+            from modules import sd_models
+            sd_models.unload_model_weights()
+        except Exception as exc:
+            raise HTTPException(500, f"no se pudo descargar el modelo: {exc}")
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                torch.cuda.ipc_collect()
+        except Exception:
+            pass
+        gc.collect()
+        after = _proc_mb()
+        freed = (before - after) if (before > 0 and after > 0) else -1
+        print(f"[sd-studio] liberar memoria: {before} -> {after} MB (freed={freed})", flush=True)
+        return {"ok": True, "before_mb": before, "after_mb": after, "freed_mb": freed}
 
     app.mount("/studio", StaticFiles(directory=STATIC_DIR, html=True), name="sd-studio")
 
