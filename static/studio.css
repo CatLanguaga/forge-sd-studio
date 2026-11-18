@@ -77,8 +77,9 @@ svg { width: 1.15em; height: 1.15em; display: block; }
 .lora-chip .thumb { width: 40px; height: 40px; border-radius: 8px; background: var(--panel-3) center/cover; }
 .lora-chip .name { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .lora-chip .w { display: flex; align-items: center; gap: 8px; }
-.lora-chip input[type=range] { flex: 1; }
-.lora-chip output { font-variant-numeric: tabular-nums; font-size: 12px; color: var(--muted); width: 32px; text-align: right; }
+.lora-chip input[type=range] { flex: 1; min-width: 0; }
+.lora-chip .w-num { flex: none; width: 60px; padding: 3px 6px; text-align: right; font-variant-numeric: tabular-nums; font-size: 12px; border-radius: 7px; background: var(--panel-3); -moz-appearance: textfield; }
+.lora-chip .w-num::-webkit-inner-spin-button, .lora-chip .w-num::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
 .lora-chip .triggers { grid-column: 2 / 4; display: flex; flex-wrap: wrap; gap: 4px; }
 .lora-chip .triggers button { border: 1px solid var(--line); background: var(--bg-2); border-radius: 999px; padding: 1px 8px; font-size: 11px; color: var(--muted); }
 .lora-chip .triggers button:hover { color: var(--text); border-color: var(--accent); }
