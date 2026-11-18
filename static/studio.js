@@ -2244,10 +2244,10 @@ document.querySelectorAll('a.nav-btn[href="/"]').forEach((a) => {
 })();
 
 /* ==============================================================================
-   Nube: Google Drive (listar, miniaturas, subida automatica)
-   Backend: scripts/drive.py -> /studio/api/drive/*
+   Nube: Google Drive (listar, miniaturas, NSFW, borrar, subida automatica)
+   Backend: scripts/drive.py -> /studio/api/drive/*  +  /studio/api/nsfw*
    ============================================================================== */
-const DRV = { path: '', busy: false };
+const DRV = { path: '', busy: false, nsfw: { blur: true, items: {} }, revealed: new Set() };
 
 function hxDriveEnsureUI() {
   const sidebar = document.querySelector('.sidebar');
@@ -2272,6 +2272,9 @@ function hxDriveEnsureUI() {
           <span id="drv-status" class="sub">…</span>
           <div style="margin-left:auto;display:flex;gap:8px;align-items:center">
             <label class="chip" style="cursor:pointer;display:flex;gap:6px;align-items:center">
+              <input type="checkbox" id="drv-blur"> Difuminar NSFW
+            </label>
+            <label class="chip" style="cursor:pointer;display:flex;gap:6px;align-items:center">
               <input type="checkbox" id="drv-auto"> Auto
             </label>
             <button class="chip" id="drv-upload" type="button">Subir ahora</button>
@@ -2282,9 +2285,10 @@ function hxDriveEnsureUI() {
         <div id="drv-grid" class="card-grid"></div>
       </section>`;
     (document.querySelector('.app') || document.body).append(v);
-    $('#drv-refresh').onclick = () => { hxDriveStatus(); hxDriveFiles(DRV.path); };
+    $('#drv-refresh').onclick = () => { hxDriveStatus(); hxDriveFiles(DRV.path, true); };
     $('#drv-upload').onclick = () => hxDriveUploadNow();
     $('#drv-auto').onchange = (e) => hxDriveAuto(e.target.checked);
+    $('#drv-blur').onchange = (e) => hxDriveBlur(e.target.checked);
   }
 }
 
@@ -2296,7 +2300,7 @@ function hxDriveOpen() {
     document.querySelectorAll('.nav-btn[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === 'drive'));
   }
   hxDriveStatus();
-  hxDriveFiles(DRV.path);
+  hxDriveFiles(DRV.path, true);
 }
 
 async function hxDriveStatus() {
@@ -2321,58 +2325,149 @@ async function hxDriveStatus() {
   }
 }
 
-async function hxDriveFiles(path) {
+async function hxDriveNsfwLoad() {
+  try {
+    const st = await api('/studio/api/nsfw');
+    DRV.nsfw = { blur: st.blur !== false, items: st.items || {} };
+  } catch (e) { /* sin estado: todo visible */ }
+  const chk = document.getElementById('drv-blur');
+  if (chk) chk.checked = !!DRV.nsfw.blur;
+}
+
+async function hxDriveFiles(path, fresh) {
   DRV.path = path || '';
+  DRV.revealed.clear();
   const grid = document.getElementById('drv-grid');
   const crumbs = document.getElementById('drv-crumbs');
   if (!grid) return;
-  grid.innerHTML = '<div class="muted">Cargando…</div>';
+  if (!grid.dataset.loaded || grid.dataset.path !== DRV.path || fresh) {
+    grid.innerHTML = '<div class="muted">Cargando…</div>';
+  }
+  if (!DRV.nsfwLoaded) { await hxDriveNsfwLoad(); DRV.nsfwLoaded = true; }
   try {
     const r = await api('/studio/api/drive/files?path=' + encodeURIComponent(DRV.path));
     if (crumbs) {
       crumbs.innerHTML = '';
       const root = el('button', 'chip' + (DRV.path ? '' : ' active'), 'SD Generadas');
-      root.type = 'button'; root.onclick = () => hxDriveFiles('');
+      root.type = 'button'; root.onclick = () => hxDriveFiles('', true);
       crumbs.append(root);
       let acc = '';
       (DRV.path ? DRV.path.split('/') : []).forEach((part) => {
         acc = acc ? acc + '/' + part : part;
         const target = acc;
         const b = el('button', 'chip active', esc(part));
-        b.type = 'button'; b.onclick = () => hxDriveFiles(target);
+        b.type = 'button'; b.onclick = () => hxDriveFiles(target, true);
         crumbs.append(b);
       });
-      if (r.dirs.length) {
-        r.dirs.forEach((d) => {
-          const b = el('button', 'chip', '📁 ' + esc(d.name));
-          b.type = 'button'; b.onclick = () => hxDriveFiles(d.path);
-          crumbs.append(b);
-        });
-      }
+      (r.dirs || []).forEach((d) => {
+        const b = el('button', 'chip', '📁 ' + esc(d.name));
+        b.type = 'button'; b.onclick = () => hxDriveFiles(d.path, true);
+        crumbs.append(b);
+      });
     }
     grid.innerHTML = '';
+    grid.dataset.path = DRV.path;
+    grid.dataset.loaded = '1';
     if (!r.files.length) {
       grid.append(el('div', 'muted', 'No hay imagenes en esta carpeta.'));
       return;
     }
-    r.files.forEach((f) => {
-      const box = el('div', 'm-card');
-      box.style.cssText = 'cursor:pointer;padding:0;overflow:hidden';
-      const url = '/studio/api/drive/file?path=' + encodeURIComponent(f.path);
-      const thumb = '/studio/api/drive/thumb?path=' + encodeURIComponent(f.path);
-      const img = el('img');
-      img.loading = 'lazy';
-      img.style.cssText = 'width:100%;display:block;aspect-ratio:1;object-fit:cover';
-      img.src = thumb;
-      const cap = el('div', '', '<div class="sub" style="padding:6px 8px;font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(f.name) + '</div>');
-      box.append(img, cap);
-      box.onclick = () => window.open(url, '_blank');
-      grid.append(box);
-    });
+    r.files.forEach((f) => grid.append(hxDriveCard(f)));
   } catch (e) {
     grid.innerHTML = '';
     grid.append(el('div', 'muted', 'No pude listar Drive: ' + e.message));
   }
+}
+
+function hxDriveCard(f) {
+  const flagged = !!DRV.nsfw.items[f.path];
+  const hidden = flagged && DRV.nsfw.blur && !DRV.revealed.has(f.path);
+  const url = '/studio/api/drive/file?path=' + encodeURIComponent(f.path);
+  const thumb = '/studio/api/drive/thumb?path=' + encodeURIComponent(f.path);
+
+  const box = el('div', 'm-card');
+  box.style.cssText = 'padding:0;overflow:hidden;position:relative';
+
+  const holder = el('div');
+  holder.style.cssText = 'position:relative;cursor:pointer';
+
+  const img = el('img');
+  img.loading = 'lazy';
+  img.decoding = 'async';
+  img.style.cssText = 'width:100%;display:block;aspect-ratio:1;object-fit:cover';
+  if (hidden) img.style.filter = 'blur(18px)';
+  img.src = thumb;
+  holder.append(img);
+
+  if (hidden) {
+    const ov = el('div', '', '🔞 NSFW<br><span style="font-size:10px;opacity:.8">clic para ver</span>');
+    ov.style.cssText = 'position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;'
+      + 'background:rgba(6,8,12,.35);color:#fff;font-size:12px;text-align:center;letter-spacing:.5px';
+    holder.append(ov);
+  }
+
+  holder.onclick = () => {
+    if (hidden && !DRV.revealed.has(f.path)) {
+      DRV.revealed.add(f.path);
+      render();
+      return;
+    }
+    window.open(url, '_blank');
+  };
+
+  const cap = el('div');
+  cap.style.cssText = 'display:flex;align-items:center;gap:4px;padding:5px 6px';
+  const nm = el('div', 'sub', esc(f.name));
+  nm.style.cssText = 'font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1';
+  const bNsfw = el('button', 'chip', flagged ? '🔞' : '🔓');
+  bNsfw.type = 'button';
+  bNsfw.title = flagged ? 'Quitar marca NSFW' : 'Marcar como NSFW';
+  bNsfw.style.cssText = 'padding:2px 6px;font-size:11px;min-width:0';
+  if (flagged) bNsfw.style.borderColor = '#ff6b6b';
+  bNsfw.onclick = async (ev) => {
+    ev.stopPropagation();
+    try {
+      const r = await api('/studio/api/nsfw/flag', { path: f.path, on: !flagged });
+      DRV.nsfw.items = r.items || {};
+      DRV.revealed.delete(f.path);
+      render();
+      toast(flagged ? 'NSFW desmarcado' : 'Marcado como NSFW', 'ok');
+    } catch (e) { toast('No se pudo marcar: ' + e.message, 'err'); }
+  };
+  const bDel = el('button', 'chip', '🗑');
+  bDel.type = 'button';
+  bDel.title = 'Borrar local y en Drive';
+  bDel.style.cssText = 'padding:2px 6px;font-size:11px;min-width:0';
+  bDel.onclick = (ev) => { ev.stopPropagation(); hxDriveDelete(f); };
+  cap.append(nm, bNsfw, bDel);
+
+  box.append(holder, cap);
+  function render() {
+    box.replaceWith(hxDriveCard(f));
+  }
+  return box;
+}
+
+async function hxDriveDelete(f) {
+  const ok = confirm('¿Borrar "' + f.name + '"?\n\nSe elimina del Google Drive y también el archivo local.\nNo se puede deshacer.');
+  if (!ok) return;
+  try {
+    const r = await api('/studio/api/drive/delete', { path: f.path, cloud: true, local: true });
+    toast('Borrada: ' + f.name + ' (local: ' + (r.local || []).length + ')', 'ok');
+    hxDriveFiles(DRV.path, true);
+  } catch (e) {
+    toast('No se pudo borrar: ' + e.message, 'err');
+  }
+}
+
+async function hxDriveBlur(on) {
+  try {
+    const r = await api('/studio/api/nsfw/blur', { on: !!on });
+    DRV.nsfw.blur = !!r.blur;
+    DRV.revealed.clear();
+    hxDriveFiles(DRV.path);
+    toast('Difuminado NSFW: ' + (DRV.nsfw.blur ? 'activado' : 'desactivado'), 'ok');
+  } catch (e) { toast('No se pudo cambiar el difuminado: ' + e.message, 'err'); }
 }
 
 async function hxDriveUploadNow() {
@@ -2390,7 +2485,7 @@ async function hxDriveUploadNow() {
         DRV.busy = false;
         toast('Drive: ' + (s.last_uploaded || 0) + ' archivo(s) subidos', 'ok');
         hxDriveStatus();
-        hxDriveFiles(DRV.path);
+        hxDriveFiles(DRV.path, true);
       } else if (Date.now() - t0 > 180000) {
         clearInterval(tick);
         DRV.busy = false;
@@ -2413,4 +2508,4 @@ async function hxDriveAuto(on) {
   }
 }
 
-setTimeout(() => { try { hxDriveEnsureUI(); } catch (e) { console.warn('[hermes] drive ui', e); } }, 600);
+setTimeout(() => { try { hxDriveEnsureUI(); hxDriveNsfwLoad().then(() => { DRV.nsfwLoaded = true; }); } catch (e) { console.warn('[hermes] drive ui', e); } }, 600);

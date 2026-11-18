@@ -131,6 +131,53 @@ def _make_thumb(cfg: dict, sub: str, dest: str) -> bool:
             pass
 
 
+
+# ---------------------------------------------------------------- cache y prewarm
+
+_list_cache: dict = {}
+_cache_lock = threading.Lock()
+_TTL_LIST = 120      # segundos que vale un listado
+_TTL_STATUS = 60
+
+
+def _cache_get(key: str, ttl: int):
+    with _cache_lock:
+        hit = _list_cache.get(key)
+    if not hit:
+        return None
+    ts, value = hit
+    if time.time() - ts > ttl:
+        return None
+    return value
+
+
+def _cache_put(key: str, value):
+    with _cache_lock:
+        _list_cache[key] = (time.time(), value)
+        if len(_list_cache) > 64:
+            oldest = sorted(_list_cache.items(), key=lambda kv: kv[1][0])[:16]
+            for k, _ in oldest:
+                _list_cache.pop(k, None)
+
+
+def _cache_clear():
+    with _cache_lock:
+        _list_cache.clear()
+
+
+def _prewarm_thumbs(cfg: dict, files: list) -> None:
+    """Genera en segundo plano las miniaturas que faltan (de a una, con el semaforo)."""
+    def worker():
+        for f in files[:16]:
+            try:
+                dest = _thumb_file(f["path"])
+                if os.path.isfile(dest) and os.path.getsize(dest) > 0:
+                    continue
+                _make_thumb(cfg, f["path"], dest)
+            except Exception:
+                continue
+    threading.Thread(target=worker, daemon=True).start()
+
 def _pending(cfg: dict) -> int:
     """Cuenta imagenes locales que no estan en el state.json del subidor."""
     try:
@@ -169,6 +216,8 @@ def _upload_job(cfg: dict) -> None:
         _state["running"] = True
     try:
         n, out = _run_uploader(cfg)
+        if n:
+            _cache_clear()
         with _lock:
             _state.update(running=False, last_run=int(time.time()), last_uploaded=n,
                           last_error="" if n or "FALLO" not in out else out[-300:])
@@ -203,6 +252,80 @@ class UploadBody(BaseModel):
     dry_run: bool = False
 
 
+class DeleteBody(BaseModel):
+    path: str
+    cloud: bool = True
+    local: bool = True
+
+
+class NsfwFlagBody(BaseModel):
+    path: str
+    on: bool = True
+
+
+class NsfwBulkBody(BaseModel):
+    paths: list[str] = []
+    on: bool = True
+
+
+class NsfwBlurBody(BaseModel):
+    on: bool = True
+
+
+
+# ---------------------------------------------------------------- NSFW (marca + blur)
+
+NSFW_FILE = os.path.join(EXT_DIR, "nsfw.json")
+_nsfw_lock = threading.Lock()
+
+
+def _nsfw_load() -> dict:
+    try:
+        with open(NSFW_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            data.setdefault("items", {})
+            data.setdefault("blur", True)
+            return data
+    except Exception:
+        pass
+    return {"blur": True, "items": {}}
+
+
+def _nsfw_save(data: dict) -> None:
+    tmp = NSFW_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, NSFW_FILE)
+
+
+def _prefetch_lists(cfg: dict) -> None:
+    """Pre-carga los listados de las carpetas de primer nivel para que abrirlas sea instantaneo."""
+    time.sleep(8)
+    try:
+        code, out, _ = _rclone(cfg, ["lsjson", _remote_path(cfg), "--dirs-only"], timeout=120)
+        if code != 0:
+            return
+        names = [d.get("Name") for d in json.loads(out.decode("utf-8", "ignore")) if d.get("IsDir")]
+    except Exception:
+        return
+    for name in names:
+        try:
+            if _cache_get("ls:" + name, _TTL_LIST) is not None:
+                continue
+            c2, o2, _ = _rclone(cfg, ["lsjson", _remote_path(cfg, name), "--no-mimetype"], timeout=120)
+            if c2 != 0:
+                continue
+            entries = json.loads(o2.decode("utf-8", "ignore"))
+            files = [{"name": e.get("Name"), "dir": False, "size": e.get("Size"),
+                      "mod": (e.get("ModTime") or "")[:19].replace("T", " "),
+                      "path": (name + "/" + e.get("Name")).strip("/")}
+                     for e in entries if not e.get("IsDir")]
+            files.sort(key=lambda x: x.get("mod") or "", reverse=True)
+            _cache_put("ls:" + name, {"path": name, "dirs": [], "files": files, "total": len(files)})
+        except Exception:
+            continue
+
 def register(app: FastAPI) -> None:
     cfg0 = _cfg()
     _state["auto"] = bool(cfg0.get("auto"))
@@ -213,12 +336,13 @@ def register(app: FastAPI) -> None:
         code, out, err = _rclone(cfg, ["listremotes"], timeout=20)
         remotes = [x.strip() for x in (out or b"").decode("utf-8", "ignore").splitlines() if x.strip()]
         remote_ok = cfg["remote"] in remotes
-        folders = []
-        if remote_ok:
+        folders = _cache_get("folders", _TTL_STATUS) or []
+        if remote_ok and not folders:
             c2, o2, _ = _rclone(cfg, ["lsjson", _remote_path(cfg), "--dirs-only"], timeout=60)
             if c2 == 0:
                 try:
                     folders = [d["Name"] for d in json.loads(o2.decode("utf-8", "ignore"))]
+                    _cache_put("folders", folders)
                 except Exception:
                     folders = []
         with _lock:
@@ -243,6 +367,9 @@ def register(app: FastAPI) -> None:
     @app.get("/studio/api/drive/files")
     async def drive_files(path: str = ""):
         cfg = _cfg()
+        cached = _cache_get("ls:" + path, _TTL_LIST)
+        if cached is not None:
+            return cached
         code, out, err = _rclone(cfg, ["lsjson", _remote_path(cfg, path), "--no-mimetype"], timeout=120)
         if code != 0:
             raise HTTPException(500, (err or b"").decode("utf-8", "ignore")[:300] or "rclone fallo")
@@ -267,7 +394,10 @@ def register(app: FastAPI) -> None:
         dirs = [x for x in items if x["dir"]]
         files = [x for x in items if not x["dir"]]
         files.sort(key=lambda x: x.get("mod") or "", reverse=True)
-        return {"path": path, "dirs": dirs, "files": files, "total": len(files)}
+        payload = {"path": path, "dirs": dirs, "files": files, "total": len(files)}
+        _cache_put("ls:" + path, payload)
+        _prewarm_thumbs(cfg, files)
+        return payload
 
     @app.get("/studio/api/drive/thumb")
     async def drive_thumb(path: str):
@@ -294,6 +424,42 @@ def register(app: FastAPI) -> None:
         ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
         return Response(content=out, media_type=ctype, headers={"Cache-Control": "max-age=3600"})
 
+    @app.get("/studio/api/nsfw")
+    async def nsfw_state():
+        with _nsfw_lock:
+            return _nsfw_load()
+
+    @app.post("/studio/api/nsfw/flag")
+    async def nsfw_flag(body: NsfwFlagBody):
+        with _nsfw_lock:
+            data = _nsfw_load()
+            if body.on:
+                data["items"][body.path] = True
+            else:
+                data["items"].pop(body.path, None)
+            _nsfw_save(data)
+            return {"ok": True, "blur": data.get("blur", True), "items": data["items"]}
+
+    @app.post("/studio/api/nsfw/bulk")
+    async def nsfw_bulk(body: NsfwBulkBody):
+        with _nsfw_lock:
+            data = _nsfw_load()
+            for p in body.paths:
+                if body.on:
+                    data["items"][p] = True
+                else:
+                    data["items"].pop(p, None)
+            _nsfw_save(data)
+            return {"ok": True, "items": data["items"]}
+
+    @app.post("/studio/api/nsfw/blur")
+    async def nsfw_blur(body: NsfwBlurBody):
+        with _nsfw_lock:
+            data = _nsfw_load()
+            data["blur"] = bool(body.on)
+            _nsfw_save(data)
+            return {"ok": True, "blur": data["blur"]}
+
     @app.post("/studio/api/drive/upload")
     async def drive_upload():
         cfg = _cfg()
@@ -303,6 +469,55 @@ def register(app: FastAPI) -> None:
         threading.Thread(target=_upload_job, args=(cfg,), daemon=True).start()
         return {"ok": True, "started": True}
 
+
+    @app.post("/studio/api/drive/delete")
+    async def drive_delete(body: DeleteBody):
+        """Borra la imagen en Drive y, si se pide, tambien el archivo local."""
+        cfg = _cfg()
+        if not body.path or ".." in body.path:
+            raise HTTPException(400, "path invalido")
+        out = {"ok": True, "cloud": None, "local": []}
+        name = os.path.basename(body.path)
+
+        if body.cloud:
+            code, _, err = _rclone(cfg, ["deletefile", _remote_path(cfg, body.path)], timeout=120)
+            if code != 0:
+                raise HTTPException(500, "Drive: " + (err or b"").decode("utf-8", "ignore")[:200])
+            out["cloud"] = True
+
+        if body.local:
+            for root in cfg.get("roots") or []:
+                if not os.path.isdir(root):
+                    continue
+                for dirpath, _, names in os.walk(root):
+                    if name in names:
+                        full = os.path.join(dirpath, name)
+                        try:
+                            os.remove(full)
+                            out["local"].append(full)
+                        except OSError:
+                            pass
+            try:
+                with open(cfg["state"], "r", encoding="utf-8") as f:
+                    seen = json.load(f)
+                if name in seen:
+                    seen.pop(name, None)
+                    with open(cfg["state"], "w", encoding="utf-8") as f:
+                        json.dump(seen, f, ensure_ascii=False, indent=1)
+            except Exception:
+                pass
+
+        try:
+            tf = _thumb_file(body.path)
+            if os.path.isfile(tf):
+                os.remove(tf)
+        except OSError:
+            pass
+
+        _cache_clear()
+        print(f"[sd-studio] borrada {body.path} (cloud={out['cloud']} local={len(out['local'])})", flush=True)
+        return out
+
     @app.post("/studio/api/drive/auto")
     async def drive_auto(body: AutoBody):
         cfg = _save_cfg({"auto": bool(body.enabled)})
@@ -311,4 +526,5 @@ def register(app: FastAPI) -> None:
         return {"ok": True, "auto": bool(cfg.get("auto"))}
 
     threading.Thread(target=_watcher, args=(cfg0,), daemon=True).start()
+    threading.Thread(target=_prefetch_lists, args=(cfg0,), daemon=True).start()
     print(f"[sd-studio] drive: auto={cfg0.get('auto')} intervalo={cfg0.get('interval')}s", flush=True)
