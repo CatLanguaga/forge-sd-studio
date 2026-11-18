@@ -2242,3 +2242,175 @@ document.querySelectorAll('a.nav-btn[href="/"]').forEach((a) => {
   if (classic) sidebar.insertBefore(a, classic); else sidebar.append(a);
   if (typeof hydrateIcons === 'function') hydrateIcons();
 })();
+
+/* ==============================================================================
+   Nube: Google Drive (listar, miniaturas, subida automatica)
+   Backend: scripts/drive.py -> /studio/api/drive/*
+   ============================================================================== */
+const DRV = { path: '', busy: false };
+
+function hxDriveEnsureUI() {
+  const sidebar = document.querySelector('.sidebar');
+  if (sidebar && !document.getElementById('hx-drive-btn')) {
+    const b = el('button', 'nav-btn');
+    b.id = 'hx-drive-btn';
+    b.dataset.view = 'drive';
+    b.title = 'Google Drive: lo que ya subiste y subida automatica';
+    b.innerHTML = '<span data-icon="images"></span><small>Nube</small>';
+    b.onclick = () => { hxDriveOpen(); };
+    const classic = sidebar.querySelector('a.nav-btn[href="/classic"], a.nav-btn[href="/"]');
+    if (classic) sidebar.insertBefore(b, classic); else sidebar.append(b);
+  }
+  if (!document.getElementById('view-drive')) {
+    const v = el('main', 'view');
+    v.id = 'view-drive';
+    v.style.cssText = 'overflow:auto;flex:1;min-width:0';
+    v.innerHTML = `
+      <section style="max-width:1180px;margin:0 auto;padding:18px 22px">
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+          <h2 style="margin:0;font-size:18px">Nube · Google Drive</h2>
+          <span id="drv-status" class="sub">…</span>
+          <div style="margin-left:auto;display:flex;gap:8px;align-items:center">
+            <label class="chip" style="cursor:pointer;display:flex;gap:6px;align-items:center">
+              <input type="checkbox" id="drv-auto"> Auto
+            </label>
+            <button class="chip" id="drv-upload" type="button">Subir ahora</button>
+            <button class="chip" id="drv-refresh" type="button">Refrescar</button>
+          </div>
+        </div>
+        <div id="drv-crumbs" style="margin:14px 0 10px;display:flex;gap:6px;flex-wrap:wrap"></div>
+        <div id="drv-grid" class="card-grid"></div>
+      </section>`;
+    (document.querySelector('.app') || document.body).append(v);
+    $('#drv-refresh').onclick = () => { hxDriveStatus(); hxDriveFiles(DRV.path); };
+    $('#drv-upload').onclick = () => hxDriveUploadNow();
+    $('#drv-auto').onchange = (e) => hxDriveAuto(e.target.checked);
+  }
+}
+
+function hxDriveOpen() {
+  hxDriveEnsureUI();
+  if (typeof showView === 'function') showView('drive');
+  else {
+    document.querySelectorAll('.view').forEach((x) => x.classList.toggle('active', x.id === 'view-drive'));
+    document.querySelectorAll('.nav-btn[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === 'drive'));
+  }
+  hxDriveStatus();
+  hxDriveFiles(DRV.path);
+}
+
+async function hxDriveStatus() {
+  const line = document.getElementById('drv-status');
+  if (!line) return;
+  try {
+    const s = await api('/studio/api/drive/status');
+    const parts = [];
+    if (!s.remote_ok) parts.push('⚠ remoto ' + s.remote + ' no responde');
+    else parts.push('conectado · ' + s.remote + s.base);
+    parts.push(s.pending + ' pendiente(s)');
+    if (s.running) parts.push('subiendo…');
+    else if (s.last_run) parts.push('última subida: ' + (s.last_uploaded || 0) + ' archivo(s)');
+    if (s.last_error) parts.push('error: ' + s.last_error.slice(0, 60));
+    line.textContent = parts.join(' · ');
+    line.style.color = s.remote_ok ? '' : '#ff6b6b';
+    const chk = document.getElementById('drv-auto');
+    if (chk) chk.checked = !!s.auto;
+  } catch (e) {
+    line.textContent = 'Drive no disponible: ' + e.message;
+    line.style.color = '#ff6b6b';
+  }
+}
+
+async function hxDriveFiles(path) {
+  DRV.path = path || '';
+  const grid = document.getElementById('drv-grid');
+  const crumbs = document.getElementById('drv-crumbs');
+  if (!grid) return;
+  grid.innerHTML = '<div class="muted">Cargando…</div>';
+  try {
+    const r = await api('/studio/api/drive/files?path=' + encodeURIComponent(DRV.path));
+    if (crumbs) {
+      crumbs.innerHTML = '';
+      const root = el('button', 'chip' + (DRV.path ? '' : ' active'), 'SD Generadas');
+      root.type = 'button'; root.onclick = () => hxDriveFiles('');
+      crumbs.append(root);
+      let acc = '';
+      (DRV.path ? DRV.path.split('/') : []).forEach((part) => {
+        acc = acc ? acc + '/' + part : part;
+        const target = acc;
+        const b = el('button', 'chip active', esc(part));
+        b.type = 'button'; b.onclick = () => hxDriveFiles(target);
+        crumbs.append(b);
+      });
+      if (r.dirs.length) {
+        r.dirs.forEach((d) => {
+          const b = el('button', 'chip', '📁 ' + esc(d.name));
+          b.type = 'button'; b.onclick = () => hxDriveFiles(d.path);
+          crumbs.append(b);
+        });
+      }
+    }
+    grid.innerHTML = '';
+    if (!r.files.length) {
+      grid.append(el('div', 'muted', 'No hay imagenes en esta carpeta.'));
+      return;
+    }
+    r.files.forEach((f) => {
+      const box = el('div', 'm-card');
+      box.style.cssText = 'cursor:pointer;padding:0;overflow:hidden';
+      const url = '/studio/api/drive/file?path=' + encodeURIComponent(f.path);
+      const thumb = '/studio/api/drive/thumb?path=' + encodeURIComponent(f.path);
+      const img = el('img');
+      img.loading = 'lazy';
+      img.style.cssText = 'width:100%;display:block;aspect-ratio:1;object-fit:cover';
+      img.src = thumb;
+      const cap = el('div', '', '<div class="sub" style="padding:6px 8px;font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(f.name) + '</div>');
+      box.append(img, cap);
+      box.onclick = () => window.open(url, '_blank');
+      grid.append(box);
+    });
+  } catch (e) {
+    grid.innerHTML = '';
+    grid.append(el('div', 'muted', 'No pude listar Drive: ' + e.message));
+  }
+}
+
+async function hxDriveUploadNow() {
+  if (DRV.busy) return;
+  DRV.busy = true;
+  toast('Subiendo lo nuevo a Drive…', 'ok');
+  try {
+    await api('/studio/api/drive/upload', {});
+    const t0 = Date.now();
+    const tick = setInterval(async () => {
+      const s = await api('/studio/api/drive/status').catch(() => null);
+      if (!s) return;
+      if (!s.running) {
+        clearInterval(tick);
+        DRV.busy = false;
+        toast('Drive: ' + (s.last_uploaded || 0) + ' archivo(s) subidos', 'ok');
+        hxDriveStatus();
+        hxDriveFiles(DRV.path);
+      } else if (Date.now() - t0 > 180000) {
+        clearInterval(tick);
+        DRV.busy = false;
+        toast('La subida sigue en segundo plano', '');
+      }
+    }, 2500);
+  } catch (e) {
+    DRV.busy = false;
+    toast('No se pudo subir: ' + e.message, 'err');
+  }
+}
+
+async function hxDriveAuto(on) {
+  try {
+    const r = await api('/studio/api/drive/auto', { enabled: !!on });
+    toast('Subida automatica: ' + (r.auto ? 'activada' : 'desactivada'), 'ok');
+    hxDriveStatus();
+  } catch (e) {
+    toast('No se pudo cambiar el modo automatico: ' + e.message, 'err');
+  }
+}
+
+setTimeout(() => { try { hxDriveEnsureUI(); } catch (e) { console.warn('[hermes] drive ui', e); } }, 600);

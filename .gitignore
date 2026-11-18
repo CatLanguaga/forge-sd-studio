@@ -5,3 +5,5 @@ server.log
 relaunch_job.json
 *.bak
 __pycache__/
+drive.json
+.thumbs/
