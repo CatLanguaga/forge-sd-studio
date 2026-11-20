@@ -16,6 +16,7 @@ Registers on app start:
                                            Forge Neo: switch in place (lazy load on next generation, no restart);
                                            optional `modules` = VAE/text-encoder files (Neo)
   GET  /studio/api/server-model         -> checkpoint + VAE/TE modules the server will use next
+  GET  /studio/api/compat               -> {"checkpoints"|"loras": {name: {arch, family}}} for LoRA compatibility marks
   GET  /studio/api/video-models         -> Wan 2.2 I2V files detected (high/low checkpoints, umt5, VAE, LoRA)
   GET  /studio/api/video/latest?after=  -> newest video Neo saved after `after` (epoch s); the API
                                            itself never returns the video path
@@ -373,6 +374,119 @@ def _st_metadata(path):
         return {}
 
 
+# ---------------------------------------------------------------- LoRA <-> checkpoint compatibility
+
+_header_cache = {}  # path -> (mtime, size, {"arch": str, "family": str})
+_header_lock = threading.Lock()
+
+# Civitai version ids that show up in ss_sd_model_name when a LoRA was trained on a downloaded base.
+_CIVITAI_BASES = {"290640": "pony", "889818": "illustrious"}
+_RE_ILLU = re.compile(r"illu|noob|ilxl|(?:^|[^a-z])il{1,2}(?:[^a-z]|$)|(?:^|[^a-z])wai(?:[^a-z]|$)")
+
+
+def _st_header(path):
+    """
+    Full safetensors header of `path`.
+
+    @param path: file path of a .safetensors model
+    @return: (metadata dict, list of tensor key names); ({}, []) when unreadable or not safetensors
+    """
+    try:
+        with open(path, "rb") as f:
+            n = struct.unpack("<Q", f.read(8))[0]
+            if n <= 0 or n > 50_000_000:
+                return {}, []
+            head = json.loads(f.read(n).decode("utf-8"))
+        md = head.pop("__metadata__", None) or {}
+        return md, list(head)
+    except Exception:
+        return {}, []
+
+
+def _detect_arch(md: dict, keys: list, name: str) -> str:
+    """
+    Model architecture of a checkpoint or LoRA: 'sdxl', 'sd15', 'sd2', 'flux', 'anima', 'wan' or '' (unknown).
+
+    Order of evidence: training metadata (ss_base_model_version, modelspec.architecture), then tensor
+    key names (works for checkpoints, which usually carry no metadata), then the file name as last resort.
+    """
+    s = (str(md.get("modelspec.architecture", "")) + " " + str(md.get("ss_base_model_version", ""))).lower()
+    if "anima" in s or "cosmos" in s:
+        return "anima"
+    if "flux" in s:
+        return "flux"
+    if "wan" in s:
+        return "wan"
+    if "xl" in s:  # sdxl_base_v1-0, sdxl_a1111_compat, stable-diffusion-xl-v1-base/lora
+        return "sdxl"
+    if "sd_v1" in s or "stable-diffusion-v1" in s:
+        return "sd15"
+    if "sd_v2" in s or "stable-diffusion-v2" in s:
+        return "sd2"
+
+    def has(*parts):
+        return any(p in k for k in keys for p in parts)
+
+    if keys:
+        if has("double_blocks", "single_transformer_blocks", "single_blocks"):
+            return "flux"
+        if has("cross_attn") and has("ffn."):
+            return "wan"
+        if has("conditioner.embedders.1", "lora_te2_", "text_encoder_2", "lora_unet_input_blocks_", "label_emb"):
+            return "sdxl"
+        if has("cond_stage_model.transformer", "lora_unet_down_blocks_"):
+            return "sd15"
+
+    n = (name or "").lower()
+    if "anima" in n:
+        return "anima"
+    if re.search(r"wan2|lightx2v", n):
+        return "wan"
+    if "flux" in n:
+        return "flux"
+    if re.search(r"pony|sdxl|xl|illu|noob", n):
+        return "sdxl"
+    return ""
+
+
+def _detect_family(md: dict, name: str) -> str:
+    """
+    SDXL sub-family the model belongs to ('illustrious', 'pony') or '' when unknown.
+    LoRAs from one family load on the other but lose fidelity, so the UI shows them as "partial".
+    The base model name in the training metadata wins over the file name.
+    """
+    base = str(md.get("ss_sd_model_name", "")).lower()
+    for cid, fam in _CIVITAI_BASES.items():
+        if cid in base:
+            return fam
+    for text in (base, (name or "").lower()):
+        if "pony" in text:
+            return "pony"
+        if _RE_ILLU.search(text):
+            return "illustrious"
+    return ""
+
+
+def _model_profile(path: str, name: str) -> dict:
+    """
+    {"arch", "family"} of a model file, cached by (mtime, size) so re-scans only read new/changed files.
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {"arch": "", "family": ""}
+    with _header_lock:
+        hit = _header_cache.get(path)
+        if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
+            return hit[2]
+    md, keys = _st_header(path) if path.lower().endswith(".safetensors") else ({}, [])
+    arch = _detect_arch(md, keys, os.path.basename(path))
+    prof = {"arch": arch, "family": _detect_family(md, os.path.basename(path)) if arch == "sdxl" else ""}
+    with _header_lock:
+        _header_cache[path] = (st.st_mtime, st.st_size, prof)
+    return prof
+
+
 def _curated():
     path = os.path.join(EXT_DIR, "lora_triggers.json")
     if not os.path.isfile(path):
@@ -415,10 +529,57 @@ def _tag_counts(raw):
     return [{"tag": t, "count": c} for t, c in sorted(counts.items(), key=lambda kv: -kv[1])]
 
 
+# Tags de apariencia/encuadre que describen al dataset y no a lo que aporta la LoRA.
+_GENERIC_TAG_RE = re.compile(
+    r"(?:^|\s)(?:hair|eyes|bangs|breasts|background|ahoge|sidelocks|ponytail|twintails|braid|"
+    r"collarbone|navel|lips|eyelashes|teeth|signature|watermark|artist name|username|"
+    r"(?:solo|solo focus|1girl|1boy|2girls|multiple girls|looking at viewer))(?:$|\s)",
+    re.I,
+)
+
+
+def _classify_tags(tags, num_images=0):
+    """Ordena tags de ss_tag_frequency por utilidad y les pone `kind`.
+
+    - base:     presentes en >=95% de las imagenes (lo que el dataset siempre tuvo).
+    - clave:    el resto, salvo apariencia generica: lo que diferencia a la LoRA.
+    - generico: pelo/ojos/pechos/fondo, etc. Ruido del dataset.
+    Orden de salida: clave (max 40), base (max 20), generico (max 20), cada grupo por frecuencia.
+    `num_images` es ss_num_train_images; si falta, se usa el conteo maximo.
+    """
+    if not tags:
+        return tags
+    top = max(t["count"] for t in tags)
+    n = top
+    try:
+        ni = int(num_images or 0)
+        if top <= ni <= top * 1.05:  # solo si cuadra (con repeats ss_num_train_images se infla)
+            n = ni
+    except Exception:
+        pass
+    cut = n * 0.95 if n >= 5 else float("inf")
+    groups = {"clave": [], "base": [], "generico": []}
+    for t in tags:
+        if _GENERIC_TAG_RE.search(t["tag"]) and t["count"] < n:
+            kind = "generico"
+        elif t["count"] >= cut:
+            kind = "base"
+        elif _GENERIC_TAG_RE.search(t["tag"]):
+            kind = "generico"
+        else:
+            kind = "clave"
+        groups[kind].append({**t, "kind": kind})
+    # recorte por grupo: que muchas claves no dejen fuera la base
+    return groups["clave"][:40] + groups["base"][:20] + groups["generico"][:20]
+
+
 def _title_tag(raw: str):
     """`c_yunli (honkai star rail)_nbe11_xl` -> `yunli (honkai star rail)`."""
     t = str(raw or "").strip()
     if not t or t.lower().startswith("training_"):
+        return ""
+    # titulos por defecto de los entrenadores (kohya/OneTrainer): no dicen nada del modelo
+    if t.lower() in {"lora", "lycoris", "locon", "loha", "lokr", "model", "output", "last", "untitled", "my_lora", "network"}:
         return ""
     t = re.sub(r"^[a-z]{1,2}_", "", t)
     t = re.sub(r"_(?:nbe|xl|anima|il|v\d)[^ (]*$", "", t, flags=re.I)
@@ -432,7 +593,14 @@ def _filename_tag(stem: str):
     s = re.sub(r"^[A-Za-z]+\d+_", "", stem)
     s = re.sub(r"_v\d+(\.\d+)?(_epoch_\d+)?$", "", s, flags=re.I)
     s = re.sub(r"_epoch_\d+$", "", s, flags=re.I)
-    s = s.replace("_", " ").strip(" -_,")
+    # sufijos de modelo base / version (`venus_body_ILXL_v2` -> `venus_body`); se repite por si vienen encadenados
+    base_sfx = r"[_-](?:ilxl|il|xl|sdxl|sd15|sd1\.5|pony|pdxl|noob(?:ai)?|illustrious|nbe?\d*|v\d+(?:\.\d+)*|-?\d{6})$"
+    for _ in range(3):
+        s = re.sub(base_sfx, "", s, flags=re.I)
+    # tokens de version/base/dim en cualquier posicion (`ppw_v8_Illuv2stable_128` -> `ppw`)
+    noise = re.compile(r"^(?:v\d+(?:\.\d+)*\w*|\d+|illu\w*|ilxl|il|xl|sdxl|pony|pdxl|noob\w*|nbe?\d*)$", re.I)
+    s = " ".join(w for w in s.split("_") if w and not noise.match(w))
+    s = s.strip(" -_,")
     s = re.sub(r"\s+", " ", s)
     if "(" in s or len(s.split()) >= 2:
         return s
@@ -458,7 +626,8 @@ def _lora_payload(net):
     md_file = _st_metadata(net.filename)
     md = {**md_net, **md_file}  # el archivo manda sobre lo que cachea el backend
 
-    tags = [t for t in _tag_counts(md.get("ss_tag_frequency") or md.get("ss_tag_frequency_") or md.get("tag_frequency")) if t["tag"]][:60]
+    tags = [t for t in _tag_counts(md.get("ss_tag_frequency") or md.get("ss_tag_frequency_") or md.get("tag_frequency")) if t["tag"]]
+    tags = _classify_tags(tags, md.get("ss_num_train_images"))
     origen = "metadata" if tags else ""
     extra_links = []
 
@@ -693,6 +862,22 @@ def on_app_started(_demo, app: FastAPI):
         """Checkpoint and VAE/TE modules the server will use for the next generation."""
         mods = [os.path.basename(m) for m in (getattr(shared.opts, "forge_additional_modules", None) or [])]
         return {"title": shared.opts.sd_model_checkpoint, "modules": mods, "neo": _neo_main_entry() is not None}
+
+    @app.get("/studio/api/compat")
+    def model_compat():
+        """
+        Architecture profile of every checkpoint and LoRA, so the UI can mark LoRAs that don't fit the
+        active checkpoint. Sync def -> FastAPI runs it in a worker thread (it reads file headers).
+
+        @return: {"checkpoints": {title: {"arch", "family"}}, "loras": {name: {"arch", "family"}}}
+        """
+        ckpts = {info.title: _model_profile(info.filename, info.title) for info in list(sd_models.checkpoints_list.values())}
+        nets = _networks()
+        loras = {}
+        if nets is not None:
+            for net in list(nets.available_networks.values()):
+                loras[net.name] = _model_profile(net.filename, net.name)
+        return {"checkpoints": ckpts, "loras": loras}
 
     @app.get("/studio/api/video-models")
     async def video_models():

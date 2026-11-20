@@ -145,7 +145,7 @@ function VID_DEFAULTS() {
 }
 const ADV_KEYS = ['sampler', 'scheduler', 'steps', 'cfg', 'clip', 'subseed', 'subseedStrength', 'hrScale', 'hrDenoise', 'hrSteps', 'adDenoise', 'adConfidence'];
 const VID_ADV_KEYS = ['vidSteps', 'vidShift', 'vidLora', 'vidCfg'];
-const KIND_LABEL = { txt2img: 'Generar', img2img: 'Transformar', upscale: 'Upscale x2', refine: 'Refinar', fix: 'Caras/manos', variation: 'Variación', upload: 'Subida', video: 'Video' };
+const KIND_LABEL = { txt2img: 'Generar', img2img: 'Transformar', upscale: 'Upscale x2', refine: 'Refinar', fix: 'Caras/manos', variation: 'Variación', zone: 'Zona', upload: 'Subida', video: 'Video' };
 /** Wan output size per quality: target pixel area (long×short side of the 16:9 reference). */
 const VID_RES = { 480: 832 * 480, 576: 1024 * 576, 720: 1280 * 720 };
 const VID_FPS = 16; // fixed in Forge Neo (modules/images.py save_video)
@@ -165,6 +165,7 @@ const S = {
   hasCN: false, cnPose: '', cnIPA: '', // ControlNet extension present + OpenPose / IP-Adapter model names
   pngInfo: null,
   allModels: [], allLoras: [], // unfiltered server lists (models/loras above hide the video ones)
+  compat: null, // /studio/api/compat: { checkpoints: {title: {arch, family}}, loras: {name: {arch, family}} }; null = unknown
   vidBase: null, // start image of the Video view: { blob, dataURL, w, h, src, url }
   vidModels: null, // /studio/api/video-models result: { ok, missing, high, low, te, vae, lora, lora_low }
 };
@@ -371,7 +372,10 @@ async function loadServer() {
     // for flow models (Flux, Anima…) and on SDXL return a flat gray image, but Neo lists them with no flag.
     // Studio only drives SDXL for now; revisit when flow models are supported (fase 2).
     const samplers = allSamplers.filter((s) => !/ RF$|^Flux Realistic$/i.test(s.name));
-    const loraNames = await api('/studio/api/lora-names').catch(() => ({}));
+    const [loraNames, compat] = await Promise.all([
+      api('/studio/api/lora-names').catch(() => ({})), api('/studio/api/compat').catch(() => null),
+    ]);
+    S.compat = compat;
     const pv = await api('/studio/api/previews').catch(() => null);
     S.previews = pv ? { checkpoint: new Set(pv.checkpoint), lora: new Set(pv.lora) } : null;
     // Video checkpoints (Wan) and their LoRAs only work in the Video view: keep them out of the image pickers.
@@ -456,8 +460,61 @@ async function setCheckpoint(title) {
     S.model = r.title; store.set('studio.imageModel', r.title); toast('Modelo listo: ' + shortName(title), 'ok');
   } catch (e) { toast('Error al cambiar modelo: ' + e.message, 'err'); return false; }
   finally { busy(''); }
-  renderModelCard(); renderModelsPage();
+  renderModelCard(); renderModelsPage(); renderLoraChips(); // compat marks depend on the active model
   return true;
+}
+
+/* ----------------------------------------------------------------------- LoRA compatibility */
+const ARCH_LABEL = { sdxl: 'SDXL', sd15: 'SD 1.5', sd2: 'SD 2', flux: 'Flux', anima: 'Anima', wan: 'Wan (video)' };
+const FAMILY_LABEL = { illustrious: 'Illustrious/Noob', pony: 'Pony' };
+/**
+ * How well a LoRA fits the active checkpoint, from the server-side header scan (/studio/api/compat).
+ * - ok:   same architecture and same SDXL family (or family unknown on either side)
+ * - warn: same architecture, different family (e.g. Pony LoRA on Illustrious): loads, weaker/odd results
+ * - bad:  different architecture (e.g. Anima LoRA on SDXL): Forge skips most of its weights
+ * - unk:  no architecture info for the LoRA or the checkpoint
+ * @param {string} name  LoRA name as in /sdapi/v1/loras
+ * @returns {{lvl: 'ok'|'warn'|'bad'|'unk', sym: string, tip: string}}
+ */
+function loraCompat(name) {
+  const l = S.compat?.loras?.[name], m = S.compat?.checkpoints?.[S.model];
+  const fam = (p) => (p.family ? ' · ' + FAMILY_LABEL[p.family] : '');
+  if (!l?.arch) return { lvl: 'unk', sym: '?', tip: 'Compatibilidad desconocida: la LoRA no trae datos de su modelo base.' };
+  if (!m?.arch) return { lvl: 'unk', sym: '?', tip: 'Compatibilidad desconocida: no se pudo leer el modelo activo.' };
+  const lt = ARCH_LABEL[l.arch] + fam(l), mt = ARCH_LABEL[m.arch] + fam(m);
+  if (l.arch !== m.arch) return { lvl: 'bad', sym: '✕', tip: `Incompatible: LoRA para ${lt}, modelo activo ${mt}.` };
+  if (l.family && m.family && l.family !== m.family) return { lvl: 'warn', sym: '≈', tip: `Parcial: LoRA entrenada en ${lt}, modelo activo ${mt}. Carga, pero con menos fidelidad.` };
+  return { lvl: 'ok', sym: '✓', tip: `Compatible: ${lt}` + (l.family && m.family ? '' : ' (familia no confirmada)') + '.' };
+}
+/** Small colored mark (✓ ≈ ✕ ?) with the explanation as tooltip. */
+function compatBadge(name) {
+  const c = loraCompat(name);
+  const b = el('span', 'compat compat-' + c.lvl, c.sym);
+  b.title = c.tip; b.setAttribute('aria-label', c.tip);
+  return b;
+}
+
+/**
+ * Re-scan models/LoRAs/VAEs on the running server (no restart) and reload every list.
+ * Reports what appeared since the last load, and re-renders the picker if it is open.
+ */
+async function refreshLists() {
+  const before = { m: new Set(S.allModels.map((x) => x.title)), l: new Set(S.allLoras.map((x) => x.name)) };
+  busy('Buscando LoRAs y modelos nuevos…');
+  try {
+    await Promise.all([
+      api('/sdapi/v1/refresh-checkpoints', {}).catch(() => {}), api('/sdapi/v1/refresh-vae', {}).catch(() => {}),
+      api('/sdapi/v1/refresh-loras', {}).catch(() => {}),
+    ]);
+  } finally { busy(''); }
+  S.coverBust = Date.now();
+  await loadServer();
+  if (!S.apiOk) return;
+  const newM = S.allModels.filter((x) => !before.m.has(x.title)).length;
+  const newL = S.allLoras.filter((x) => !before.l.has(x.name)).length;
+  const parts = [newL && `${newL} LoRA${newL > 1 ? 's' : ''}`, newM && `${newM} modelo${newM > 1 ? 's' : ''}`].filter(Boolean);
+  toast(parts.length ? 'Nuevos: ' + parts.join(', ') + '.' : `Sin archivos nuevos (${S.loras.length} LoRAs, ${S.models.length} modelos).`, 'ok');
+  if (!$('#picker').hidden) $('#picker-search').dispatchEvent(new Event('input'));
 }
 /**
  * Wait for the server restart triggered by /studio/api/switch-checkpoint.
@@ -537,8 +594,9 @@ function renderLoraChips() {
     const info = S.loras.find((x) => x.name === l.name);
     const chip = el('div', 'lora-chip');
     chip.append(coverEl('thumb', 'lora', l.name));
-    const mid = el('div', '', `<div class="name" title="${esc(l.name)} · clic para renombrar">${esc(shortName(loraLabel(l.name)))}</div><div class="w"><input type="range" min="-1" max="8" step="0.05" value="${l.weight}"><input class="w-num" type="number" min="-1" max="8" step="0.01" value="${l.weight}" title="Fuerza exacta (-1 a 8)" aria-label="Fuerza de la LoRA"></div>`);
+    const mid = el('div', '', `<div class="name-row"><div class="name" title="${esc(l.name)} · clic para renombrar">${esc(shortName(loraLabel(l.name)))}</div></div><div class="w"><input type="range" min="-1" max="8" step="0.05" value="${l.weight}"><input class="w-num" type="number" min="-1" max="8" step="0.01" value="${l.weight}" title="Fuerza exacta (-1 a 8)" aria-label="Fuerza de la LoRA"></div>`);
     $('.name', mid).onclick = () => renameLora(l.name);
+    $('.name-row', mid).prepend(compatBadge(l.name));
     const range = $('input[type=range]', mid), num = $('.w-num', mid);
     range.oninput = () => { l.weight = +range.value; num.value = range.value; persist(); };
     // The typed value is the source of truth: the slider snaps to 0.05, so never read the weight back from it here.
@@ -581,6 +639,7 @@ function modelCard(kind, item, opts = {}) {
     const ed = el('span', 'edit-btn', icon('pencil')); ed.title = 'Renombrar'; ed.setAttribute('role', 'button');
     ed.onclick = (e) => { e.stopPropagation(); renameLora(item.name); };
     cover.append(ed);
+    cover.append(compatBadge(item.name));
     if (S.loraNames[item.name]) body.append(el('div', 'sub file', esc(shortName(item.name))));
   }
   if (opts.sub) body.append(el('div', 'sub', esc(opts.sub)));
@@ -668,13 +727,52 @@ function openPicker(kind, onPick) {
 }
 
 /* ======================================================================= generation queue */
-function fullPrompt(st) {
-  const tags = st.loras.filter((l) => l.weight !== 0).map((l) => `<lora:${l.name}:${l.weight}>`).join(' ');
-  return [st.prompt.trim(), tags].filter(Boolean).join(' ');
+/** `<lora:name:weight>` tags of the active LoRAs (weight 0 = disabled), space separated. */
+function loraTags(st) {
+  return (st.loras || []).filter((l) => l.weight !== 0).map((l) => `<lora:${l.name}:${l.weight}>`).join(' ');
 }
+function fullPrompt(st) {
+  return [st.prompt.trim(), loraTags(st)].filter(Boolean).join(' ');
+}
+/**
+ * Scheduler for passes that start from an existing image (ADetailer, hires fix, img2img).
+ * Linear Quadratic keeps sigma near its maximum for the first half of the steps, and partial
+ * passes run only the tail of the schedule: denoise 0.4 starts at sigma ~13.5 (Karras: ~0.6).
+ * The area is redrawn from almost pure noise, which pastes noise or a miniature of the whole
+ * scene over faces and hands. Those passes use Karras; the first txt2img pass is not affected.
+ * @param {string} name  scheduler selected by the user
+ * @returns {string} scheduler that is safe for a partial denoise
+ */
+function partialScheduler(name) { return name === 'Linear Quadratic' ? 'Karras' : name; }
+/**
+ * ADetailer units for the face and hand passes.
+ * The hand unit must not inherit the image prompt: an empty ad_prompt makes ADetailer reuse the
+ * full prompt (character LoRAs included), and the small hand crop is enlarged to the full canvas,
+ * so the model draws a miniature of the character inside the hand. It gets its own prompt, a fixed
+ * inpaint size and a lower denoise. "[PROMPT]" in the negative expands to the user's negative prompt.
+ * @param {boolean} skipImg2img  skip the img2img pass and run only ADetailer
+ * @param {object} [st]  settings snapshot
+ * @returns {object} alwayson_scripts entry for ADetailer
+ */
 function adArgs(skipImg2img, st = S.st) {
-  const unit = (model) => ({ ad_model: model, ad_denoising_strength: st.adDenoise ?? 0.4, ad_confidence: st.adConfidence ?? 0.3 });
-  return { ADetailer: { args: [true, !!skipImg2img, unit('face_yolov8n.pt'), unit('hand_yolov8n.pt')] } };
+  const scheduler = partialScheduler(st.scheduler);
+  const denoise = st.adDenoise ?? 0.4;
+  const confidence = st.adConfidence ?? 0.3;
+  // ADetailer inherits the job's scheduler unless ad_use_sampler is on (it then needs the sampler too).
+  const schedulerArgs = scheduler !== st.scheduler ? { ad_use_sampler: true, ad_sampler: st.sampler, ad_scheduler: scheduler } : {};
+  const unit = (model) => ({ ad_model: model, ad_denoising_strength: denoise, ad_confidence: confidence, ...schedulerArgs });
+  const handUnit = {
+    ...unit('hand_yolov8n.pt'),
+    ad_prompt: 'detailed hand, five fingers, detailed fingers, correct hand anatomy',
+    ad_negative_prompt: '[PROMPT], 1girl, 1boy, person, face, head, body, miniature, chibi, extra fingers, fused fingers',
+    ad_denoising_strength: Math.min(denoise, 0.3),
+    ad_confidence: Math.max(confidence, 0.4),
+    ad_inpaint_only_masked_padding: 64,
+    ad_use_inpaint_width_height: true,
+    ad_inpaint_width: 768,
+    ad_inpaint_height: 768,
+  };
+  return { ADetailer: { args: [true, !!skipImg2img, unit('face_yolov8n.pt'), handUnit] } };
 }
 /** Fields shared by txt2img and img2img: prompt, sampling, seeds, ADetailer. */
 function commonPayload(st) {
@@ -744,14 +842,14 @@ function withControlNet(p, st, route) {
 /** @param {string} [route]  poseRoute() taken when the job was queued ('none' = no ControlNet) */
 function img2imgPayload(st, route = 'none') {
   const [w, h] = baseSize(st);
-  const p = { ...commonPayload(st), init_images: [S.base.dataURL], denoising_strength: st.baseDenoise, width: w, height: h, resize_mode: +st.baseFit || 1 };
+  const p = { ...commonPayload(st), scheduler: partialScheduler(st.scheduler), init_images: [S.base.dataURL], denoising_strength: st.baseDenoise, width: w, height: h, resize_mode: +st.baseFit || 1 };
   return withControlNet(p, st, route);
 }
 /** @param {string} [route]  poseRoute() taken when the job was queued ('none' = no ControlNet) */
 function txt2imgPayload(st, route = 'none') {
   const p = { ...commonPayload(st), width: st.width, height: st.height };
   withControlNet(p, st, route);
-  if (st.hires) Object.assign(p, { enable_hr: true, hr_scale: st.hrScale, hr_upscaler: st.hrUpscaler || S.ultra, denoising_strength: st.hrDenoise, hr_second_pass_steps: st.hrSteps });
+  if (st.hires) Object.assign(p, { enable_hr: true, hr_scale: st.hrScale, hr_upscaler: st.hrUpscaler || S.ultra, denoising_strength: st.hrDenoise, hr_second_pass_steps: st.hrSteps, hr_scheduler: partialScheduler(st.scheduler) });
   // Forge Neo bug: via API hr_additional_modules defaults to None and the hires pass crashes
   // ("'NoneType' object is not iterable" in main_entry.modules_change). Ask for the same VAE/TE.
   // Neo also defaults hr_cfg to 1.0 (hires pass ignores the negative prompt); reForge reuses cfg_scale.
@@ -1005,7 +1103,7 @@ async function improve(r, mode) {
   if (!S.apiOk) { toast('Sin conexión con la API.', 'err'); return; }
   const src = await blobToDataURL(r.blob);
   const st = { ...DEFAULTS, ...(r.params || {}) };
-  const base = { prompt: fullPrompt(st), negative_prompt: st.negative, sampler_name: st.sampler, scheduler: st.scheduler, cfg_scale: st.cfg, init_images: [src], save_images: true, send_images: true, override_settings: { CLIP_stop_at_last_layers: st.clip, sd_vae: vaeOverride(resolveVae(r.vae || st.vae) || S.st.vae) } };
+  const base = { prompt: fullPrompt(st), negative_prompt: st.negative, sampler_name: st.sampler, scheduler: partialScheduler(st.scheduler), cfg_scale: st.cfg, init_images: [src], save_images: true, send_images: true, override_settings: { CLIP_stop_at_last_layers: st.clip, sd_vae: vaeOverride(resolveVae(r.vae || st.vae) || S.st.vae) } };
   let job;
   if (mode === 'upscale') {
     job = { kind: 'upscale', title: `${r.w}×${r.h} → ${r.w * 2}×${r.h * 2} (${S.ultra})`, count: 1, ar: r.w / r.h, st, parent: r.id,
@@ -1026,6 +1124,237 @@ async function improve(r, mode) {
       exec: () => api('/sdapi/v1/img2img', { ...base, width: r8(r.w), height: r8(r.h), steps: st.steps, denoising_strength: d, seed: -1 }) };
   }
   closeLightbox(); showView('generate');
+  enqueue(job);
+}
+
+/* ======================================================================= zone editor
+ * "Editar zona": the user masks part of an image and writes what should be there; only that part
+ * is redrawn (img2img inpaint, "only masked") and pasted back over the untouched image.
+ *
+ * It reuses on purpose the mechanism behind the old ADetailer hand bug: the masked crop is enlarged
+ * to a full SDXL canvas and redrawn there, so small areas get a lot of detail. The bug came from
+ * sending the FULL image prompt to that crop (the model drew the whole character inside the hand);
+ * here the crop gets only the local prompt, plus the character LoRAs if the user asks for them.
+ */
+const ZONE = {
+  r: null,          // history record being edited
+  tool: 'rect',     // 'rect' | 'brush' | 'erase'
+  undo: [],         // ImageData snapshots of the mask canvas (max ZONE_UNDO)
+  drag: null,       // { x, y, snap } while a pointer is down
+  negEdited: false, // user typed in the negative -> stop regenerating it
+  count: 1,
+};
+const ZONE_UNDO = 20;
+const ZONE_RGBA = '#ef4444'; // mask paint color on screen; exported as white
+/** Tags that keep the model from drawing a person inside a small crop (the "parasitic twin"). */
+const ZONE_ANTI_TWIN = 'miniature, chibi, extra fingers, fused fingers, extra limbs';
+const ZONE_ANTI_PERSON = '1girl, 1boy, person, full body';
+
+/**
+ * Default negative for the zone pass: the image's own negative + anti-twin tags.
+ * Person tags are left out when the character LoRAs are included (face edits need them).
+ * @param {object} st  settings of the source image
+ * @param {boolean} withLoras  "Incluir LoRAs del personaje" checked
+ * @returns {string}
+ */
+function zoneNegative(st, withLoras) {
+  return [st.negative?.trim(), ZONE_ANTI_TWIN, withLoras ? '' : ZONE_ANTI_PERSON].filter(Boolean).join(', ');
+}
+
+/** Opens the zone editor for history record `r` (on top of the lightbox). */
+async function openZoneEditor(r) {
+  if (!S.apiOk) { toast('Sin conexión con la API.', 'err'); return; }
+  ZONE.r = r; ZONE.undo = []; ZONE.negEdited = false;
+  const st = { ...DEFAULTS, ...(r.params || {}) };
+  const img = new Image();
+  const url = URL.createObjectURL(r.blob);
+  await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = url; }).catch(() => null);
+  URL.revokeObjectURL(url);
+  if (!img.naturalWidth) { toast('No se pudo abrir la imagen.', 'err'); return; }
+  const w = img.naturalWidth, h = img.naturalHeight;
+  const ci = $('#zone-img'), cm = $('#zone-mask');
+  ci.width = cm.width = w; ci.height = cm.height = h;
+  ci.getContext('2d').drawImage(img, 0, 0);
+  cm.getContext('2d').clearRect(0, 0, w, h);
+  $('#zone-loras').checked = false;
+  $('#zone-neg').value = zoneNegative(st, false);
+  $('#zone').hidden = false;
+  fitZoneCanvas();
+  $('#zone-prompt').focus();
+}
+
+/** Scales the canvas pair (CSS size only) to fit the stage; drawing stays in image pixels. */
+function fitZoneCanvas() {
+  if ($('#zone').hidden) return;
+  const stage = $('#zone-stage'), cm = $('#zone-mask');
+  const pad = 32;
+  const k = Math.min((stage.clientWidth - pad) / cm.width, (stage.clientHeight - pad) / cm.height);
+  const wrap = $('#zone-wrap');
+  wrap.style.width = Math.max(1, Math.floor(cm.width * k)) + 'px';
+  wrap.style.height = Math.max(1, Math.floor(cm.height * k)) + 'px';
+}
+
+/** Pointer position in image pixels (the canvas is shown scaled). */
+function zonePoint(e) {
+  const cm = $('#zone-mask'), b = cm.getBoundingClientRect();
+  return { x: (e.clientX - b.left) * (cm.width / b.width), y: (e.clientY - b.top) * (cm.height / b.height) };
+}
+
+/** Brush size in image pixels: the slider is in screen pixels so it feels the same at any zoom. */
+function zoneBrush() {
+  const cm = $('#zone-mask');
+  return +$('#zone-size').value * (cm.width / cm.getBoundingClientRect().width);
+}
+
+function zonePushUndo() {
+  const cm = $('#zone-mask');
+  ZONE.undo.push(cm.getContext('2d').getImageData(0, 0, cm.width, cm.height));
+  if (ZONE.undo.length > ZONE_UNDO) ZONE.undo.shift();
+}
+
+function zoneStroke(ctx, a, b) {
+  ctx.globalCompositeOperation = ZONE.tool === 'erase' ? 'destination-out' : 'source-over';
+  ctx.strokeStyle = ctx.fillStyle = ZONE_RGBA;
+  ctx.lineWidth = zoneBrush(); ctx.lineCap = ctx.lineJoin = 'round';
+  ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+}
+
+function bindZoneEditor() {
+  const cm = $('#zone-mask'), ctx = cm.getContext('2d', { willReadFrequently: true });
+  const setTool = (t) => { ZONE.tool = t; $$('[data-zone-tool]').forEach((b) => b.classList.toggle('active', b.dataset.zoneTool === t)); };
+  $$('[data-zone-tool]').forEach((b) => b.onclick = () => setTool(b.dataset.zoneTool));
+
+  cm.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    cm.setPointerCapture(e.pointerId);
+    zonePushUndo();
+    const p = zonePoint(e);
+    ZONE.drag = { ...p, last: p, snap: ZONE.tool === 'rect' ? ctx.getImageData(0, 0, cm.width, cm.height) : null };
+    if (ZONE.tool !== 'rect') zoneStroke(ctx, p, p);
+  });
+  cm.addEventListener('pointermove', (e) => {
+    const d = ZONE.drag; if (!d) return;
+    const p = zonePoint(e);
+    if (ZONE.tool === 'rect') {
+      // Redraw from the snapshot so the rectangle follows the pointer instead of smearing.
+      ctx.putImageData(d.snap, 0, 0);
+      ctx.globalCompositeOperation = 'source-over'; ctx.fillStyle = ZONE_RGBA;
+      ctx.fillRect(Math.min(d.x, p.x), Math.min(d.y, p.y), Math.abs(p.x - d.x), Math.abs(p.y - d.y));
+    } else { zoneStroke(ctx, d.last, p); d.last = p; }
+  });
+  const end = () => { ZONE.drag = null; ctx.globalCompositeOperation = 'source-over'; };
+  cm.addEventListener('pointerup', end); cm.addEventListener('pointercancel', end);
+
+  $('#zone-undo').onclick = () => { const s = ZONE.undo.pop(); if (s) ctx.putImageData(s, 0, 0); };
+  $('#zone-clear').onclick = () => { zonePushUndo(); ctx.clearRect(0, 0, cm.width, cm.height); };
+  $('#zone-size').oninput = (e) => { $('#zone-size-o').textContent = e.target.value; };
+
+  const setDenoise = (v) => {
+    $('#zone-denoise').value = v; $('#zone-denoise-o').textContent = (+v).toFixed(2);
+    $$('[data-zone-denoise]').forEach((b) => b.classList.toggle('active', +b.dataset.zoneDenoise === +v));
+  };
+  $$('[data-zone-denoise]').forEach((b) => b.onclick = () => setDenoise(b.dataset.zoneDenoise));
+  $('#zone-denoise').oninput = (e) => setDenoise(e.target.value);
+  $('#zone-pad').oninput = (e) => { $('#zone-pad-o').textContent = e.target.value + ' px'; };
+  $$('#zone-count [data-n]').forEach((b) => b.onclick = () => {
+    ZONE.count = +b.dataset.n; $$('#zone-count [data-n]').forEach((x) => x.classList.toggle('active', x === b));
+  });
+
+  $('#zone-neg').oninput = () => { ZONE.negEdited = true; };
+  $('#zone-loras').onchange = (e) => {
+    if (!ZONE.negEdited) $('#zone-neg').value = zoneNegative({ ...DEFAULTS, ...(ZONE.r?.params || {}) }, e.target.checked);
+  };
+  $('#zone-apply').onclick = applyZoneEdit;
+  window.addEventListener('resize', fitZoneCanvas);
+
+  document.addEventListener('keydown', (e) => {
+    if ($('#zone').hidden) return;
+    if (e.key === 'Escape') { e.stopImmediatePropagation(); $('#zone').hidden = true; return; }
+    if (e.target.matches('input, textarea')) return;
+    if (e.key.startsWith('Arrow')) { e.stopImmediatePropagation(); return; } // don't page the lightbox behind
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); $('#zone-undo').click(); return; }
+    const t = { r: 'rect', b: 'brush', e: 'erase' }[e.key.toLowerCase()];
+    if (t) setTool(t);
+  }, true); // capture: runs before the global Escape handler that would close the lightbox too
+}
+
+/**
+ * Black/white mask of the painted area plus its bounding box.
+ * @returns {{dataURL: string, box: {x: number, y: number, w: number, h: number}} | null} null if nothing is painted
+ */
+function zoneMask() {
+  const cm = $('#zone-mask'), w = cm.width, h = cm.height;
+  const src = cm.getContext('2d').getImageData(0, 0, w, h).data;
+  const out = document.createElement('canvas'); out.width = w; out.height = h;
+  const octx = out.getContext('2d'), od = octx.createImageData(w, h), d = od.data;
+  let x0 = w, y0 = h, x1 = -1, y1 = -1;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = (y * w + x) * 4, on = src[i + 3] > 0;
+    d[i] = d[i + 1] = d[i + 2] = on ? 255 : 0; d[i + 3] = 255;
+    if (on) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  }
+  if (x1 < 0) return null;
+  octx.putImageData(od, 0, 0);
+  return { dataURL: out.toDataURL('image/png'), box: { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 } };
+}
+
+/**
+ * Size the masked crop is redrawn at. With inpaint_full_res the server crops box+padding, stretches it
+ * to this size, redraws it and scales it back. ~1 MP (SDXL native) with the crop's aspect, sides 512-1536.
+ * @param {{w: number, h: number}} box  mask bounding box in image pixels
+ * @param {number} pad  inpaint_full_res_padding
+ * @returns {[number, number]}
+ */
+function zoneRenderSize(box, pad) {
+  const bw = box.w + pad * 2, bh = box.h + pad * 2;
+  const k = Math.sqrt((1024 * 1024) / (bw * bh));
+  const clamp = (n) => Math.min(1536, Math.max(512, r8(n)));
+  return [clamp(bw * k), clamp(bh * k)];
+}
+
+/**
+ * img2img payload for a zone edit.
+ * @param {object} r  source history record
+ * @param {object} st  settings of the source image (sampler, cfg, VAE, LoRAs...)
+ * @param {object} z  { src, mask, box, prompt, negative, loras, denoise, padding, count }
+ * @returns {object} body for /sdapi/v1/img2img
+ */
+function zoneEditPayload(r, st, z) {
+  const [w, h] = zoneRenderSize(z.box, z.padding);
+  return {
+    // Local prompt only: the full prompt here is what produced the "parasitic twin".
+    prompt: [z.prompt, z.loras ? loraTags(st) : ''].filter(Boolean).join(' '),
+    negative_prompt: z.negative,
+    init_images: [z.src], mask: z.mask,
+    inpainting_fill: 1,            // start from the original pixels, not noise
+    inpaint_full_res: true,        // redraw only the crop, enlarged to width x height
+    inpaint_full_res_padding: z.padding,
+    inpainting_mask_invert: 0, mask_blur: 8,
+    width: w, height: h, resize_mode: 0,
+    denoising_strength: z.denoise,
+    sampler_name: st.sampler, scheduler: partialScheduler(st.scheduler), // Linear Quadratic -> Karras
+    steps: st.steps, cfg_scale: st.cfg, seed: -1, batch_size: 1, n_iter: z.count,
+    save_images: true, send_images: true,
+    override_settings: { CLIP_stop_at_last_layers: st.clip, sd_vae: vaeOverride(resolveVae(r.vae || st.vae) || S.st.vae) },
+  };
+}
+
+/** Validates the editor, queues the zone job and closes the editor + lightbox. */
+async function applyZoneEdit() {
+  const r = ZONE.r; if (!r) return;
+  const prompt = $('#zone-prompt').value.trim();
+  if (!prompt) { toast('Escribe qué quieres en la zona.', 'err'); $('#zone-prompt').focus(); return; }
+  const m = zoneMask();
+  if (!m) { toast('Marca la zona primero (rectángulo o pincel).', 'err'); return; }
+  const st = { ...DEFAULTS, ...(r.params || {}) };
+  const payload = zoneEditPayload(r, st, {
+    src: await blobToDataURL(r.blob), mask: m.dataURL, box: m.box, prompt,
+    negative: $('#zone-neg').value.trim(), loras: $('#zone-loras').checked,
+    denoise: +$('#zone-denoise').value, padding: +$('#zone-pad').value, count: ZONE.count,
+  });
+  const job = { kind: 'zone', title: 'Zona: ' + prompt, count: ZONE.count, ar: r.w / r.h, st: { ...st, width: r.w, height: r.h }, parent: r.id,
+    exec: () => api('/sdapi/v1/img2img', payload) };
+  $('#zone').hidden = true; closeLightbox(); showView('generate');
   enqueue(job);
 }
 
@@ -1069,6 +1398,7 @@ function bindLightbox() {
     renderLightbox();
   };
   $$('[data-improve]').forEach((b) => b.onclick = () => improve(LB.list[LB.i], b.dataset.improve));
+  $('#lb-zone').onclick = () => openZoneEditor(LB.list[LB.i]);
   $('#var-strength').oninput = (e) => { $('#var-o').textContent = e.target.value; };
   $('#lb-base').onclick = () => { const r = LB.list[LB.i]; closeLightbox(); setBase(r.blob, 'De mis creaciones'); };
   $('#lb-reuse').onclick = async () => {
@@ -1808,11 +2138,7 @@ function bindGlobal() {
   });
   $('#only-favs').onchange = renderGallery;
   $('#upload').onchange = (e) => { handleUpload(e.target.files[0]); e.target.value = ''; };
-  $('#refresh-models').onclick = async () => {
-    busy('Refrescando…');
-    try { await Promise.all([api('/sdapi/v1/refresh-checkpoints', {}), api('/sdapi/v1/refresh-vae', {}).catch(() => {}),api('/sdapi/v1/refresh-loras', {}).catch(() => {})]); } catch { /* ignore */ }
-    busy(''); S.coverBust = Date.now(); await loadServer(); toast('Listas actualizadas.', 'ok');
-  };
+  $$('.refresh-lists').forEach((b) => { b.onclick = refreshLists; });
   $('#lora-search-page').oninput = (e) => renderLoraGrid($('#lora-grid-page'), e.target.value);
   $('#export-configs').onclick = exportConfigs;
   $('#import-configs').onchange = (e) => { importConfigs(e.target.files[0]); e.target.value = ''; };
@@ -1834,7 +2160,7 @@ function bindGlobal() {
   hydrateIcons();
   enhanceRanges();
   document.addEventListener('input', (e) => { if (e.target.matches?.('input[type=range]')) paintRange(e.target); });
-  renderStatic(); bindInputs(); bindVideo(); bindLightbox(); bindCompare(); bindGlobal(); bindPngInfo();
+  renderStatic(); bindInputs(); bindVideo(); bindLightbox(); bindZoneEditor(); bindCompare(); bindGlobal(); bindPngInfo();
   syncUI(); syncVideoUI(); setStatus();
   await loadServer();
   setInterval(async () => { if (!S.apiOk) await loadServer(); }, 5000);
@@ -2024,8 +2350,13 @@ async function hxLoraInfo(name) {
   };
 
   const trig = String(info.trigger || '').toLowerCase();
-  const tags = (info.tags || []).map((t) => t.tag).filter((t) => String(t).toLowerCase() !== trig);
-  const top = tags.slice(0, 24);
+  // kind: clave (lo que aporta la LoRA) / base (en ~todas las imagenes) / generico (apariencia del dataset)
+  const tagsOf = (kind) => (info.tags || [])
+    .filter((t) => (t.kind || 'clave') === kind && String(t.tag).toLowerCase() !== trig)
+    .map((t) => t.tag);
+  const top = tagsOf('clave').slice(0, 24);
+  const baseTags = tagsOf('base');
+  const genTags = tagsOf('generico');
   const body = el('div', 'modal-body');
   body.innerHTML = `
     <div style="display:flex;gap:12px;align-items:flex-start">
@@ -2051,9 +2382,29 @@ async function hxLoraInfo(name) {
     body.append(chips([info.trigger], (t) => { addToPrompt(t); toast('Agregado al prompt', 'ok'); }, 'Insertar en el prompt'));
   }
 
-  if (top.length) {
-    body.append(el('div', 'label', 'Palabras clave del entrenamiento'));
-    body.append(chips(top, (t) => { addToPrompt(t); toast('Agregado: ' + t, 'ok'); }, 'Insertar en el prompt'));
+  const addTag = (t) => { addToPrompt(t); toast('Agregado: ' + t, 'ok'); };
+  if (top.length || baseTags.length || genTags.length) {
+    if (top.length) {
+      body.append(el('div', 'label', 'Palabras clave del entrenamiento'));
+      body.append(chips(top, addTag, 'Insertar en el prompt'));
+    }
+    if (baseTags.length) {
+      const lb = el('div', 'label', 'Base (en casi todas las imágenes de entrenamiento)');
+      const all = el('button', 'link-btn', 'insertar todas');
+      all.type = 'button';
+      all.style.marginLeft = '8px';
+      all.onclick = () => { addToPrompt(baseTags.join(', ')); toast('Base agregada al prompt', 'ok'); };
+      lb.append(all);
+      body.append(lb);
+      body.append(chips(baseTags, addTag, 'Insertar en el prompt'));
+    }
+    if (genTags.length) {
+      const det = document.createElement('details');
+      det.style.marginTop = '6px';
+      det.innerHTML = '<summary class="sub" style="cursor:pointer">Apariencia del dataset (' + genTags.length + ')</summary>';
+      det.append(chips(genTags, addTag, 'Insertar en el prompt'));
+      body.append(det);
+    }
   } else {
     body.append(el('div', 'muted', 'Este LoRA no trae ss_tag_frequency (metadata de entrenamiento). Probá con el trigger o buscá el modelo en Civitai.'));
   }
@@ -2144,10 +2495,11 @@ async function hxLoadTags() {
 }
 const _hxLoraTriggersBase = loraTriggers;
 loraTriggers = function (l) {
-  const base = _hxLoraTriggersBase(l) || [];
-  if (base.length) return base;
-  const t = (HX.tags[l.name] && HX.tags[l.name].tags) || [];
-  return t.slice(0, 6);
+  // Prioriza lo del backend: viene clasificado (clave primero), no por frecuencia cruda.
+  const h = HX.tags[l.name];
+  const t = (h && h.tags) || [];
+  if (t.length) return (h.trigger ? [h.trigger] : []).concat(t.filter((x) => x !== h.trigger)).slice(0, 6);
+  return _hxLoraTriggersBase(l) || [];
 };
 
 /* --- borrar una LoRA del disco (con confirmación) --- */

@@ -44,7 +44,10 @@
         <div class="block">
           <div class="block-head">
             <span class="label">LoRAs</span>
-            <button class="link-btn" id="add-lora" type="button">+ Agregar</button>
+            <span class="head-actions">
+              <button class="link-btn refresh-lists" type="button" title="Detectar LoRAs y modelos nuevos (sin reiniciar)"><span data-icon="refresh"></span></button>
+              <button class="link-btn" id="add-lora" type="button">+ Agregar</button>
+            </span>
           </div>
           <div class="lora-chips" id="lora-chips"></div>
         </div>
@@ -422,7 +425,7 @@
   <main class="view" id="view-models">
     <div class="page-head">
       <h1>Modelos</h1>
-      <div class="page-actions"><button class="ghost-btn" id="refresh-models" type="button"><span data-icon="refresh"></span> Refrescar</button></div>
+      <div class="page-actions"><button class="ghost-btn refresh-lists" id="refresh-models" type="button" title="Detectar LoRAs y modelos nuevos (sin reiniciar)"><span data-icon="refresh"></span> Refrescar</button></div>
     </div>
     <h3 class="section-title">Checkpoints</h3>
     <div class="card-grid" id="ckpt-grid"></div>
@@ -481,6 +484,7 @@
     <div class="modal-head">
       <h2 id="picker-title"></h2>
       <input type="search" id="picker-search" placeholder="Buscar…">
+      <button class="icon-btn refresh-lists" type="button" title="Detectar LoRAs y modelos nuevos (sin reiniciar)"><span data-icon="refresh"></span></button>
       <button class="icon-btn" data-close type="button"><span data-icon="x"></span></button>
     </div>
     <div class="modal-body">
@@ -506,6 +510,7 @@
       <button class="ghost-btn" data-improve="upscale" type="button">Upscale x2</button>
       <button class="ghost-btn" data-improve="refine" type="button">Refinar detalles</button>
       <button class="ghost-btn" data-improve="fix" type="button" id="lb-fix">Arreglar caras/manos</button>
+      <button class="ghost-btn" id="lb-zone" type="button" title="Marca una parte de la imagen y describe qué quieres ahí">Editar zona</button>
       <div class="variation">
         <button class="ghost-btn" data-improve="variation" type="button">Variación</button>
         <label>Cuánto cambiar <output id="var-o">0.45</output><input type="range" id="var-strength" min="0.2" max="0.8" step="0.05" value="0.45"></label>
@@ -543,6 +548,58 @@
     <div class="dialog-actions">
       <button class="ghost-btn" data-close type="button">Cancelar</button>
       <button class="primary-btn" id="dialog-ok" type="button">Guardar</button>
+    </div>
+  </div>
+</div>
+
+<!-- Zone editor: mask a region of an image and redraw only that region with its own prompt
+     (img2img inpaint "only masked"). See openZoneEditor() in studio.js. -->
+<div class="modal zone-modal" id="zone" hidden>
+  <div class="modal-box zone-box">
+    <div class="modal-head">
+      <h2>Editar zona</h2>
+      <div class="zone-tools" role="toolbar">
+        <button class="chip active" data-zone-tool="rect" type="button" title="Arrastra un rectángulo (R)">▭ Rectángulo</button>
+        <button class="chip" data-zone-tool="brush" type="button" title="Pinta la zona (B)">● Pincel</button>
+        <button class="chip" data-zone-tool="erase" type="button" title="Borra parte de la zona (E)">◌ Borrador</button>
+        <label class="zone-size">Pincel <output id="zone-size-o">48</output><input type="range" id="zone-size" min="8" max="200" step="2" value="48"></label>
+        <button class="ghost-btn sm" id="zone-undo" type="button" title="Deshacer (Ctrl+Z)">Deshacer</button>
+        <button class="ghost-btn sm" id="zone-clear" type="button">Limpiar</button>
+      </div>
+      <button class="icon-btn" data-close type="button"><span data-icon="x"></span></button>
+    </div>
+    <div class="zone-body">
+      <div class="zone-stage" id="zone-stage">
+        <div class="zone-canvas-wrap" id="zone-wrap">
+          <canvas id="zone-img"></canvas>
+          <canvas id="zone-mask"></canvas>
+        </div>
+      </div>
+      <div class="zone-side">
+        <label class="label" for="zone-prompt">Qué poner en la zona</label>
+        <textarea id="zone-prompt" rows="3" placeholder="Solo lo que va en la zona: silver ring on finger · hair ribbon · different face, green eyes · correct leg anatomy"></textarea>
+        <p class="tip">Describe solo la zona, no el personaje entero: el prompt completo en un recorte pequeño dibuja una copia del personaje ahí.</p>
+        <label class="check"><input type="checkbox" id="zone-loras"> Incluir LoRAs del personaje <span class="muted">(para caras / estilo)</span></label>
+        <label class="label" for="zone-neg">Negativo de la zona</label>
+        <textarea id="zone-neg" rows="3"></textarea>
+        <div class="block-head"><span class="label">Cuánto cambiar</span><output id="zone-denoise-o">0.55</output></div>
+        <div class="chips">
+          <button class="chip" data-zone-denoise="0.4" type="button">Arreglar</button>
+          <button class="chip active" data-zone-denoise="0.55" type="button">Añadir detalle</button>
+          <button class="chip" data-zone-denoise="0.8" type="button">Reemplazar</button>
+        </div>
+        <input type="range" id="zone-denoise" min="0.3" max="0.9" step="0.05" value="0.55">
+        <div class="block-head"><span class="label">Contexto alrededor</span><output id="zone-pad-o">48 px</output></div>
+        <input type="range" id="zone-pad" min="16" max="160" step="8" value="48">
+        <div class="block-head"><span class="label">Versiones</span></div>
+        <div class="chips" id="zone-count">
+          <button class="chip active" data-n="1" type="button">1</button>
+          <button class="chip" data-n="2" type="button">2</button>
+          <button class="chip" data-n="4" type="button">4</button>
+        </div>
+        <p class="tip">Texto legible (pantallas, carteles) sale como garabatos: SDXL no escribe bien.</p>
+        <button class="primary-btn" id="zone-apply" type="button">Aplicar en la zona</button>
+      </div>
     </div>
   </div>
 </div>
