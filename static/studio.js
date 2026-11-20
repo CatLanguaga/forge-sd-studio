@@ -1147,7 +1147,16 @@ const ZONE = {
 const ZONE_UNDO = 20;
 const ZONE_RGBA = '#ef4444'; // mask paint color on screen; exported as white
 /** Tags that keep the model from drawing a person inside a small crop (the "parasitic twin"). */
-const ZONE_ANTI_TWIN = 'miniature, chibi, extra fingers, fused fingers, extra limbs';
+const ZONE_ANTI_TWIN = 'miniature, chibi, extra fingers, fused fingers, extra limbs, extra hands, multiple hands';
+/**
+ * Denoise from which the zone pass switches to "replace" mode.
+ * Below it the crop starts from the original pixels (inpainting_fill 1): good to fix or add details,
+ * but the old object's shape and color survive even at 0.8 (a phone became a phone-shaped ice cream).
+ * From it on the crop starts from the surrounding colors (inpainting_fill 0), so the old object goes away.
+ */
+const ZONE_REPLACE_AT = 0.8;
+/** @param {number} denoise  @returns {0|1} inpainting_fill for the zone pass */
+const zoneFill = (denoise) => (denoise >= ZONE_REPLACE_AT ? 0 : 1);
 const ZONE_ANTI_PERSON = '1girl, 1boy, person, full body';
 
 /**
@@ -1252,6 +1261,7 @@ function bindZoneEditor() {
   const setDenoise = (v) => {
     $('#zone-denoise').value = v; $('#zone-denoise-o').textContent = (+v).toFixed(2);
     $$('[data-zone-denoise]').forEach((b) => b.classList.toggle('active', +b.dataset.zoneDenoise === +v));
+    $('#zone-replace-tip').hidden = zoneFill(+v) === 1; // tip only in replace mode
   };
   $$('[data-zone-denoise]').forEach((b) => b.onclick = () => setDenoise(b.dataset.zoneDenoise));
   $('#zone-denoise').oninput = (e) => setDenoise(e.target.value);
@@ -1326,7 +1336,7 @@ function zoneEditPayload(r, st, z) {
     prompt: [z.prompt, z.loras ? loraTags(st) : ''].filter(Boolean).join(' '),
     negative_prompt: z.negative,
     init_images: [z.src], mask: z.mask,
-    inpainting_fill: 1,            // start from the original pixels, not noise
+    inpainting_fill: zoneFill(z.denoise), // 1 = keep the original shape, 0 = replace it (see ZONE_REPLACE_AT)
     inpaint_full_res: true,        // redraw only the crop, enlarged to width x height
     inpaint_full_res_padding: z.padding,
     inpainting_mask_invert: 0, mask_blur: 8,
