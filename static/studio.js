@@ -165,6 +165,7 @@ const S = {
   hasCN: false, cnPose: '', cnIPA: '', // ControlNet extension present + OpenPose / IP-Adapter model names
   pngInfo: null,
   allModels: [], allLoras: [], // unfiltered server lists (models/loras above hide the video ones)
+  compat: null, // /studio/api/compat: { checkpoints: {title: {arch, family}}, loras: {name: {arch, family}} }; null = unknown
   vidBase: null, // start image of the Video view: { blob, dataURL, w, h, src, url }
   vidModels: null, // /studio/api/video-models result: { ok, missing, high, low, te, vae, lora, lora_low }
 };
@@ -371,7 +372,10 @@ async function loadServer() {
     // for flow models (Flux, Anima…) and on SDXL return a flat gray image, but Neo lists them with no flag.
     // Studio only drives SDXL for now; revisit when flow models are supported (fase 2).
     const samplers = allSamplers.filter((s) => !/ RF$|^Flux Realistic$/i.test(s.name));
-    const loraNames = await api('/studio/api/lora-names').catch(() => ({}));
+    const [loraNames, compat] = await Promise.all([
+      api('/studio/api/lora-names').catch(() => ({})), api('/studio/api/compat').catch(() => null),
+    ]);
+    S.compat = compat;
     const pv = await api('/studio/api/previews').catch(() => null);
     S.previews = pv ? { checkpoint: new Set(pv.checkpoint), lora: new Set(pv.lora) } : null;
     // Video checkpoints (Wan) and their LoRAs only work in the Video view: keep them out of the image pickers.
@@ -456,8 +460,61 @@ async function setCheckpoint(title) {
     S.model = r.title; store.set('studio.imageModel', r.title); toast('Modelo listo: ' + shortName(title), 'ok');
   } catch (e) { toast('Error al cambiar modelo: ' + e.message, 'err'); return false; }
   finally { busy(''); }
-  renderModelCard(); renderModelsPage();
+  renderModelCard(); renderModelsPage(); renderLoraChips(); // compat marks depend on the active model
   return true;
+}
+
+/* ----------------------------------------------------------------------- LoRA compatibility */
+const ARCH_LABEL = { sdxl: 'SDXL', sd15: 'SD 1.5', sd2: 'SD 2', flux: 'Flux', anima: 'Anima', wan: 'Wan (video)' };
+const FAMILY_LABEL = { illustrious: 'Illustrious/Noob', pony: 'Pony' };
+/**
+ * How well a LoRA fits the active checkpoint, from the server-side header scan (/studio/api/compat).
+ * - ok:   same architecture and same SDXL family (or family unknown on either side)
+ * - warn: same architecture, different family (e.g. Pony LoRA on Illustrious): loads, weaker/odd results
+ * - bad:  different architecture (e.g. Anima LoRA on SDXL): Forge skips most of its weights
+ * - unk:  no architecture info for the LoRA or the checkpoint
+ * @param {string} name  LoRA name as in /sdapi/v1/loras
+ * @returns {{lvl: 'ok'|'warn'|'bad'|'unk', sym: string, tip: string}}
+ */
+function loraCompat(name) {
+  const l = S.compat?.loras?.[name], m = S.compat?.checkpoints?.[S.model];
+  const fam = (p) => (p.family ? ' · ' + FAMILY_LABEL[p.family] : '');
+  if (!l?.arch) return { lvl: 'unk', sym: '?', tip: 'Compatibilidad desconocida: la LoRA no trae datos de su modelo base.' };
+  if (!m?.arch) return { lvl: 'unk', sym: '?', tip: 'Compatibilidad desconocida: no se pudo leer el modelo activo.' };
+  const lt = ARCH_LABEL[l.arch] + fam(l), mt = ARCH_LABEL[m.arch] + fam(m);
+  if (l.arch !== m.arch) return { lvl: 'bad', sym: '✕', tip: `Incompatible: LoRA para ${lt}, modelo activo ${mt}.` };
+  if (l.family && m.family && l.family !== m.family) return { lvl: 'warn', sym: '≈', tip: `Parcial: LoRA entrenada en ${lt}, modelo activo ${mt}. Carga, pero con menos fidelidad.` };
+  return { lvl: 'ok', sym: '✓', tip: `Compatible: ${lt}` + (l.family && m.family ? '' : ' (familia no confirmada)') + '.' };
+}
+/** Small colored mark (✓ ≈ ✕ ?) with the explanation as tooltip. */
+function compatBadge(name) {
+  const c = loraCompat(name);
+  const b = el('span', 'compat compat-' + c.lvl, c.sym);
+  b.title = c.tip; b.setAttribute('aria-label', c.tip);
+  return b;
+}
+
+/**
+ * Re-scan models/LoRAs/VAEs on the running server (no restart) and reload every list.
+ * Reports what appeared since the last load, and re-renders the picker if it is open.
+ */
+async function refreshLists() {
+  const before = { m: new Set(S.allModels.map((x) => x.title)), l: new Set(S.allLoras.map((x) => x.name)) };
+  busy('Buscando LoRAs y modelos nuevos…');
+  try {
+    await Promise.all([
+      api('/sdapi/v1/refresh-checkpoints', {}).catch(() => {}), api('/sdapi/v1/refresh-vae', {}).catch(() => {}),
+      api('/sdapi/v1/refresh-loras', {}).catch(() => {}),
+    ]);
+  } finally { busy(''); }
+  S.coverBust = Date.now();
+  await loadServer();
+  if (!S.apiOk) return;
+  const newM = S.allModels.filter((x) => !before.m.has(x.title)).length;
+  const newL = S.allLoras.filter((x) => !before.l.has(x.name)).length;
+  const parts = [newL && `${newL} LoRA${newL > 1 ? 's' : ''}`, newM && `${newM} modelo${newM > 1 ? 's' : ''}`].filter(Boolean);
+  toast(parts.length ? 'Nuevos: ' + parts.join(', ') + '.' : `Sin archivos nuevos (${S.loras.length} LoRAs, ${S.models.length} modelos).`, 'ok');
+  if (!$('#picker').hidden) $('#picker-search').dispatchEvent(new Event('input'));
 }
 /**
  * Wait for the server restart triggered by /studio/api/switch-checkpoint.
@@ -537,8 +594,9 @@ function renderLoraChips() {
     const info = S.loras.find((x) => x.name === l.name);
     const chip = el('div', 'lora-chip');
     chip.append(coverEl('thumb', 'lora', l.name));
-    const mid = el('div', '', `<div class="name" title="${esc(l.name)} · clic para renombrar">${esc(shortName(loraLabel(l.name)))}</div><div class="w"><input type="range" min="-1" max="8" step="0.05" value="${l.weight}"><input class="w-num" type="number" min="-1" max="8" step="0.01" value="${l.weight}" title="Fuerza exacta (-1 a 8)" aria-label="Fuerza de la LoRA"></div>`);
+    const mid = el('div', '', `<div class="name-row"><div class="name" title="${esc(l.name)} · clic para renombrar">${esc(shortName(loraLabel(l.name)))}</div></div><div class="w"><input type="range" min="-1" max="8" step="0.05" value="${l.weight}"><input class="w-num" type="number" min="-1" max="8" step="0.01" value="${l.weight}" title="Fuerza exacta (-1 a 8)" aria-label="Fuerza de la LoRA"></div>`);
     $('.name', mid).onclick = () => renameLora(l.name);
+    $('.name-row', mid).prepend(compatBadge(l.name));
     const range = $('input[type=range]', mid), num = $('.w-num', mid);
     range.oninput = () => { l.weight = +range.value; num.value = range.value; persist(); };
     // The typed value is the source of truth: the slider snaps to 0.05, so never read the weight back from it here.
@@ -581,6 +639,7 @@ function modelCard(kind, item, opts = {}) {
     const ed = el('span', 'edit-btn', icon('pencil')); ed.title = 'Renombrar'; ed.setAttribute('role', 'button');
     ed.onclick = (e) => { e.stopPropagation(); renameLora(item.name); };
     cover.append(ed);
+    cover.append(compatBadge(item.name));
     if (S.loraNames[item.name]) body.append(el('div', 'sub file', esc(shortName(item.name))));
   }
   if (opts.sub) body.append(el('div', 'sub', esc(opts.sub)));
@@ -1844,11 +1903,7 @@ function bindGlobal() {
   });
   $('#only-favs').onchange = renderGallery;
   $('#upload').onchange = (e) => { handleUpload(e.target.files[0]); e.target.value = ''; };
-  $('#refresh-models').onclick = async () => {
-    busy('Refrescando…');
-    try { await Promise.all([api('/sdapi/v1/refresh-checkpoints', {}), api('/sdapi/v1/refresh-vae', {}).catch(() => {}),api('/sdapi/v1/refresh-loras', {}).catch(() => {})]); } catch { /* ignore */ }
-    busy(''); S.coverBust = Date.now(); await loadServer(); toast('Listas actualizadas.', 'ok');
-  };
+  $$('.refresh-lists').forEach((b) => { b.onclick = refreshLists; });
   $('#lora-search-page').oninput = (e) => renderLoraGrid($('#lora-grid-page'), e.target.value);
   $('#export-configs').onclick = exportConfigs;
   $('#import-configs').onchange = (e) => { importConfigs(e.target.files[0]); e.target.value = ''; };

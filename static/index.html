@@ -44,7 +44,10 @@
         <div class="block">
           <div class="block-head">
             <span class="label">LoRAs</span>
-            <button class="link-btn" id="add-lora" type="button">+ Agregar</button>
+            <span class="head-actions">
+              <button class="link-btn refresh-lists" type="button" title="Detectar LoRAs y modelos nuevos (sin reiniciar)"><span data-icon="refresh"></span></button>
+              <button class="link-btn" id="add-lora" type="button">+ Agregar</button>
+            </span>
           </div>
           <div class="lora-chips" id="lora-chips"></div>
         </div>
@@ -422,7 +425,7 @@
   <main class="view" id="view-models">
     <div class="page-head">
       <h1>Modelos</h1>
-      <div class="page-actions"><button class="ghost-btn" id="refresh-models" type="button"><span data-icon="refresh"></span> Refrescar</button></div>
+      <div class="page-actions"><button class="ghost-btn refresh-lists" id="refresh-models" type="button" title="Detectar LoRAs y modelos nuevos (sin reiniciar)"><span data-icon="refresh"></span> Refrescar</button></div>
     </div>
     <h3 class="section-title">Checkpoints</h3>
     <div class="card-grid" id="ckpt-grid"></div>
@@ -481,6 +484,7 @@
     <div class="modal-head">
       <h2 id="picker-title"></h2>
       <input type="search" id="picker-search" placeholder="Buscar…">
+      <button class="icon-btn refresh-lists" type="button" title="Detectar LoRAs y modelos nuevos (sin reiniciar)"><span data-icon="refresh"></span></button>
       <button class="icon-btn" data-close type="button"><span data-icon="x"></span></button>
     </div>
     <div class="modal-body">

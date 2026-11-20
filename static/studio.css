@@ -430,3 +430,16 @@ select:hover, .field .num:hover { border-color: var(--line-2); }
 .m-card .sub.file { opacity: .6; font-size: 11px; }
 .lora-chip .name { cursor: pointer; }
 .lora-chip .name:hover { color: var(--accent); }
+
+/* LoRA refresh button + compatibility marks (✓ ok / ≈ partial / ✕ incompatible / ? unknown) */
+.head-actions { display: inline-flex; align-items: center; gap: 10px; }
+.head-actions .refresh-lists { display: inline-grid; place-items: center; color: var(--muted); }
+.head-actions .refresh-lists:hover { color: #fff; }
+.head-actions .refresh-lists svg { width: 15px; height: 15px; }
+.lora-chip .name-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.compat { flex: none; display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; font-size: 11px; font-weight: 700; line-height: 1; cursor: help; border: 1px solid currentColor; background: rgba(0,0,0,.35); }
+.compat-ok { color: var(--ok); }
+.compat-warn { color: var(--warn); }
+.compat-bad { color: var(--danger); }
+.compat-unk { color: var(--muted); }
+.m-card .cover .compat { position: absolute; left: 8px; bottom: 8px; width: 22px; height: 22px; font-size: 13px; background: rgba(0,0,0,.6); }

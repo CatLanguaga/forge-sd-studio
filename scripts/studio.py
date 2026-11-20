@@ -16,6 +16,7 @@ Registers on app start:
                                            Forge Neo: switch in place (lazy load on next generation, no restart);
                                            optional `modules` = VAE/text-encoder files (Neo)
   GET  /studio/api/server-model         -> checkpoint + VAE/TE modules the server will use next
+  GET  /studio/api/compat               -> {"checkpoints"|"loras": {name: {arch, family}}} for LoRA compatibility marks
   GET  /studio/api/video-models         -> Wan 2.2 I2V files detected (high/low checkpoints, umt5, VAE, LoRA)
   GET  /studio/api/video/latest?after=  -> newest video Neo saved after `after` (epoch s); the API
                                            itself never returns the video path
@@ -371,6 +372,119 @@ def _st_metadata(path):
             return json.loads(f.read(n).decode("utf-8")).get("__metadata__") or {}
     except Exception:
         return {}
+
+
+# ---------------------------------------------------------------- LoRA <-> checkpoint compatibility
+
+_header_cache = {}  # path -> (mtime, size, {"arch": str, "family": str})
+_header_lock = threading.Lock()
+
+# Civitai version ids that show up in ss_sd_model_name when a LoRA was trained on a downloaded base.
+_CIVITAI_BASES = {"290640": "pony", "889818": "illustrious"}
+_RE_ILLU = re.compile(r"illu|noob|ilxl|(?:^|[^a-z])il{1,2}(?:[^a-z]|$)|(?:^|[^a-z])wai(?:[^a-z]|$)")
+
+
+def _st_header(path):
+    """
+    Full safetensors header of `path`.
+
+    @param path: file path of a .safetensors model
+    @return: (metadata dict, list of tensor key names); ({}, []) when unreadable or not safetensors
+    """
+    try:
+        with open(path, "rb") as f:
+            n = struct.unpack("<Q", f.read(8))[0]
+            if n <= 0 or n > 50_000_000:
+                return {}, []
+            head = json.loads(f.read(n).decode("utf-8"))
+        md = head.pop("__metadata__", None) or {}
+        return md, list(head)
+    except Exception:
+        return {}, []
+
+
+def _detect_arch(md: dict, keys: list, name: str) -> str:
+    """
+    Model architecture of a checkpoint or LoRA: 'sdxl', 'sd15', 'sd2', 'flux', 'anima', 'wan' or '' (unknown).
+
+    Order of evidence: training metadata (ss_base_model_version, modelspec.architecture), then tensor
+    key names (works for checkpoints, which usually carry no metadata), then the file name as last resort.
+    """
+    s = (str(md.get("modelspec.architecture", "")) + " " + str(md.get("ss_base_model_version", ""))).lower()
+    if "anima" in s or "cosmos" in s:
+        return "anima"
+    if "flux" in s:
+        return "flux"
+    if "wan" in s:
+        return "wan"
+    if "xl" in s:  # sdxl_base_v1-0, sdxl_a1111_compat, stable-diffusion-xl-v1-base/lora
+        return "sdxl"
+    if "sd_v1" in s or "stable-diffusion-v1" in s:
+        return "sd15"
+    if "sd_v2" in s or "stable-diffusion-v2" in s:
+        return "sd2"
+
+    def has(*parts):
+        return any(p in k for k in keys for p in parts)
+
+    if keys:
+        if has("double_blocks", "single_transformer_blocks", "single_blocks"):
+            return "flux"
+        if has("cross_attn") and has("ffn."):
+            return "wan"
+        if has("conditioner.embedders.1", "lora_te2_", "text_encoder_2", "lora_unet_input_blocks_", "label_emb"):
+            return "sdxl"
+        if has("cond_stage_model.transformer", "lora_unet_down_blocks_"):
+            return "sd15"
+
+    n = (name or "").lower()
+    if "anima" in n:
+        return "anima"
+    if re.search(r"wan2|lightx2v", n):
+        return "wan"
+    if "flux" in n:
+        return "flux"
+    if re.search(r"pony|sdxl|xl|illu|noob", n):
+        return "sdxl"
+    return ""
+
+
+def _detect_family(md: dict, name: str) -> str:
+    """
+    SDXL sub-family the model belongs to ('illustrious', 'pony') or '' when unknown.
+    LoRAs from one family load on the other but lose fidelity, so the UI shows them as "partial".
+    The base model name in the training metadata wins over the file name.
+    """
+    base = str(md.get("ss_sd_model_name", "")).lower()
+    for cid, fam in _CIVITAI_BASES.items():
+        if cid in base:
+            return fam
+    for text in (base, (name or "").lower()):
+        if "pony" in text:
+            return "pony"
+        if _RE_ILLU.search(text):
+            return "illustrious"
+    return ""
+
+
+def _model_profile(path: str, name: str) -> dict:
+    """
+    {"arch", "family"} of a model file, cached by (mtime, size) so re-scans only read new/changed files.
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {"arch": "", "family": ""}
+    with _header_lock:
+        hit = _header_cache.get(path)
+        if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
+            return hit[2]
+    md, keys = _st_header(path) if path.lower().endswith(".safetensors") else ({}, [])
+    arch = _detect_arch(md, keys, os.path.basename(path))
+    prof = {"arch": arch, "family": _detect_family(md, os.path.basename(path)) if arch == "sdxl" else ""}
+    with _header_lock:
+        _header_cache[path] = (st.st_mtime, st.st_size, prof)
+    return prof
 
 
 def _curated():
@@ -748,6 +862,22 @@ def on_app_started(_demo, app: FastAPI):
         """Checkpoint and VAE/TE modules the server will use for the next generation."""
         mods = [os.path.basename(m) for m in (getattr(shared.opts, "forge_additional_modules", None) or [])]
         return {"title": shared.opts.sd_model_checkpoint, "modules": mods, "neo": _neo_main_entry() is not None}
+
+    @app.get("/studio/api/compat")
+    def model_compat():
+        """
+        Architecture profile of every checkpoint and LoRA, so the UI can mark LoRAs that don't fit the
+        active checkpoint. Sync def -> FastAPI runs it in a worker thread (it reads file headers).
+
+        @return: {"checkpoints": {title: {"arch", "family"}}, "loras": {name: {"arch", "family"}}}
+        """
+        ckpts = {info.title: _model_profile(info.filename, info.title) for info in list(sd_models.checkpoints_list.values())}
+        nets = _networks()
+        loras = {}
+        if nets is not None:
+            for net in list(nets.available_networks.values()):
+                loras[net.name] = _model_profile(net.filename, net.name)
+        return {"checkpoints": ckpts, "loras": loras}
 
     @app.get("/studio/api/video-models")
     async def video_models():
