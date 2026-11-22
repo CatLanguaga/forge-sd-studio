@@ -290,7 +290,12 @@ function reconcileQuality() {
 }
 
 function bindInputs() {
-  $('#prompt').addEventListener('input', (e) => { S.st.prompt = e.target.value; persist(); });
+  // re-render LoRA chips (debounced) so the ★ trigger state follows manual edits of the prompt
+  let chipTimer = 0;
+  $('#prompt').addEventListener('input', (e) => {
+    S.st.prompt = e.target.value; persist();
+    clearTimeout(chipTimer); chipTimer = setTimeout(() => { try { renderLoraChips(); } catch { /* vista no montada */ } }, 200);
+  });
   $('#negative').addEventListener('input', (e) => { S.st.negative = e.target.value; persist(); });
   $('#prompt').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); generate(); } });
   const sizeIn = () => { S.st.width = r8(+$('#cw').value || 1024); S.st.height = r8(+$('#ch').value || 1024); syncUI(); persist(); };
@@ -582,10 +587,30 @@ async function renameLora(name) {
   renderLoraChips(); renderModelsPage();
   if (!$('#picker').hidden && $('#picker-grid').className === 'card-grid' && $('#picker-title').textContent === 'Agregar LoRAs') renderLoraGrid($('#picker-grid'), $('#picker-search').value);
 }
+/** Trigger sources reliable enough to auto-insert (file/title guesses are not). */
+const TRIGGER_AUTO_SOURCES = new Set(['usuario', 'personaje', 'metadata']);
+/**
+ * Activate / deactivate a LoRA.
+ * On activation its trigger (when reliable and not already there) is put at the start of the prompt
+ * and remembered in `autoTrig`; on removal that trigger is taken out again if it is still in the prompt.
+ * @param {string} name LoRA name as used in <lora:name:w>
+ * @param {boolean} on
+ */
 function toggleLora(name, on) {
-  const has = S.st.loras.some((l) => l.name === name);
-  if (on && !has) S.st.loras.push({ name, weight: 0.8 });
-  if (!on && has) S.st.loras = S.st.loras.filter((l) => l.name !== name);
+  const cur = S.st.loras.find((l) => l.name === name);
+  if (on && !cur) {
+    const item = { name, weight: 0.8 };
+    const { trigger, source } = loraTrigger(name);
+    if (trigger && TRIGGER_AUTO_SOURCES.has(source) && !promptHas(trigger)) {
+      prependToPrompt(trigger);
+      item.autoTrig = trigger;
+    }
+    S.st.loras.push(item);
+  }
+  if (!on && cur) {
+    if (cur.autoTrig && promptHas(cur.autoTrig)) removeFromPrompt(cur.autoTrig);
+    S.st.loras = S.st.loras.filter((l) => l.name !== name);
+  }
   renderLoraChips(); persist();
 }
 function renderLoraChips() {
@@ -612,19 +637,63 @@ function renderLoraChips() {
     const rm = el('button', 'icon-btn', icon('x')); rm.type = 'button'; rm.title = 'Quitar'; rm.style.cssText = 'width:30px;height:30px';
     rm.onclick = () => toggleLora(l.name, false);
     chip.append(rm);
-    const trig = info ? loraTriggers(info) : [];
-    if (trig.length) {
-      const t = el('div', 'triggers');
-      trig.forEach((w) => { const b = el('button', '', esc(w)); b.type = 'button'; b.title = 'Agregar al prompt'; b.onclick = () => addToPrompt(w); t.append(b); });
-      chip.append(t);
+    // Trigger first (★, filled = already in the prompt, click toggles), then other keywords.
+    // file/title guesses are not shown as ★: they stay as plain keywords and the chip invites to define one
+    const lt = loraTrigger(l.name);
+    const trigger = TRIGGER_AUTO_SOURCES.has(lt.source) ? lt.trigger : '';
+    const words = (info ? loraTriggers(info) : []).filter((w) => !trigger || w.toLowerCase() !== trigger.toLowerCase()).slice(0, 5);
+    const t = el('div', 'triggers');
+    if (trigger) {
+      const on = promptHas(trigger);
+      const b = el('button', 'trig' + (on ? ' on' : ''), '★ ' + esc(trigger)); b.type = 'button';
+      b.title = on ? 'Trigger en el prompt · clic para quitarlo' : 'Trigger de la LoRA · clic para agregarlo';
+      b.onclick = () => { if (promptHas(trigger)) removeFromPrompt(trigger); else prependToPrompt(trigger); renderLoraChips(); };
+      t.append(b);
+    } else {
+      const b = el('button', 'trig empty', '＋ trigger'); b.type = 'button';
+      b.title = 'Esta LoRA no tiene trigger conocido · clic para definirlo';
+      b.onclick = () => hxLoraInfo(l.name);
+      t.append(b);
     }
+    words.forEach((w) => { const b = el('button', '', esc(w)); b.type = 'button'; b.title = 'Agregar al prompt'; b.onclick = () => addToPrompt(w); t.append(b); });
+    chip.append(t);
     box.append(chip);
   });
 }
+/** Prompt pieces (comma separated, trimmed, empties dropped). */
+const promptParts = () => S.st.prompt.split(',').map((s) => s.trim()).filter(Boolean);
+/** True when `word` is one of the prompt's comma-separated pieces (case-insensitive). */
+function promptHas(word) {
+  const w = String(word || '').trim().toLowerCase();
+  return !!w && promptParts().some((s) => s.toLowerCase() === w);
+}
+/** Append `word` to the prompt unless already present. */
 function addToPrompt(word) {
+  if (promptHas(word)) return;
   const p = S.st.prompt.trim();
-  if (p.split(',').map((s) => s.trim()).includes(word)) return;
   S.st.prompt = p ? `${p}, ${word}` : word; syncUI(); persist();
+}
+/** Put `word` at the start of the prompt (triggers work best first) unless already present. */
+function prependToPrompt(word) {
+  if (promptHas(word)) return;
+  const p = S.st.prompt.trim();
+  S.st.prompt = p ? `${word}, ${p}` : word; syncUI(); persist();
+}
+/** Remove every comma-separated piece equal to `word` (case-insensitive); the rest stays as written. */
+function removeFromPrompt(word) {
+  const w = String(word || '').trim().toLowerCase();
+  S.st.prompt = S.st.prompt.split(',').filter((s) => s.trim().toLowerCase() !== w).join(',').replace(/^\s*,\s*/, '').trim();
+  syncUI(); persist();
+}
+/**
+ * Trigger of a LoRA as resolved by the backend (/studio/api/lora-tags).
+ * @param {string} name
+ * @returns {{trigger: string, source: string}} source: usuario|personaje|metadata|titulo|archivo|none
+ */
+function loraTrigger(name) {
+  let h = {};
+  try { h = (HX.tags && HX.tags[name]) || {}; } catch { /* HX (const, declared below) not initialised yet */ }
+  return { trigger: String(h.trigger || '').trim(), source: h.trigger_source || 'none' };
 }
 
 function modelCard(kind, item, opts = {}) {
@@ -2324,6 +2393,52 @@ function hxRenderChars() {
   });
 }
 
+/**
+ * Seccion "Trigger" de la ficha de una LoRA: muestra el trigger actual y su origen, permite
+ * insertarlo, editarlo y guardarlo (POST /studio/api/lora-trigger -> lora_triggers.json).
+ * - Guardar:        el texto del campo pasa a ser el trigger (gana sobre la deteccion automatica).
+ * - Sin trigger:    marca la LoRA como "no usa trigger" (sliders); no se auto-inserta nada.
+ * - Restaurar auto: borra lo guardado y vuelve a lo detectado de la metadata/personaje.
+ * @param {object} info ficha de /studio/api/lora-info
+ * @param {HTMLElement} modal el modal abierto, para re-renderizarlo tras guardar
+ * @returns {HTMLElement}
+ */
+function hxTriggerEditor(info, modal) {
+  const SRC = { usuario: 'definido por vos', personaje: 'del personaje', metadata: 'detectado de la metadata', titulo: 'adivinado del título', archivo: 'adivinado del nombre del archivo', none: 'sin trigger' };
+  const wrap = el('div', '');
+  wrap.append(el('div', 'label', 'Trigger <span class="sub" style="font-weight:400">· ' + esc(SRC[info.trigger_source] || info.trigger_source || '—') + '</span>'));
+  const row = el('div', '');
+  row.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:8px 0';
+  const input = document.createElement('input');
+  input.type = 'text'; input.value = info.trigger || ''; input.placeholder = 'palabra que activa la LoRA';
+  input.style.cssText = 'flex:1 1 180px;min-width:0;padding:6px 10px';
+  const mk = (label, title) => { const b = el('button', 'chip', label); b.type = 'button'; b.title = title; return b; };
+  const bIns = mk('Insertar', 'Agregar el trigger al inicio del prompt');
+  const bSave = mk('Guardar', 'Usar este texto como trigger de la LoRA');
+  const bNone = mk('Sin trigger', 'Esta LoRA no usa trigger (p.ej. sliders)');
+  const bAuto = mk('Restaurar auto', 'Borrar lo guardado y volver a la detección automática');
+  bIns.onclick = () => { const v = input.value.trim(); if (!v) return; prependToPrompt(v); renderLoraChips(); toast('Agregado al prompt', 'ok'); };
+  const send = async (payload, msg) => {
+    try {
+      const fresh = await api('/studio/api/lora-trigger', { name: info.name, ...payload });
+      HX.infoCache[info.name] = fresh;
+      HX.tags[info.name] = { trigger: fresh.trigger, trigger_source: fresh.trigger_source, tags: (fresh.tags || []).map((t) => t.tag), source: fresh.source, link: (fresh.links || []).slice(0, 1) };
+      try { renderLoraChips(); renderModelsPage(); } catch { /* vista no montada */ }
+      toast(msg, 'ok');
+      modal.hidden = true;
+      hxLoraInfo(info.name);
+    } catch (e) { toast('No se pudo guardar el trigger: ' + e.message, 'err'); }
+  };
+  bSave.onclick = () => { const v = input.value.trim(); if (!v) { toast('Escribí el trigger o usá "Sin trigger".', 'err'); return; } send({ trigger: v }, 'Trigger guardado: ' + v); };
+  input.onkeydown = (e) => { if (e.key === 'Enter') bSave.onclick(); };
+  bNone.onclick = () => send({ trigger: '' }, 'Marcada sin trigger');
+  bAuto.onclick = () => send({ clear: true }, 'Trigger automático restaurado');
+  row.append(input, bIns, bSave, bNone);
+  if (info.trigger_source === 'usuario') row.append(bAuto);
+  wrap.append(row);
+  return wrap;
+}
+
 /** Ficha de un LoRA: palabras clave, trigger y botones para insertarlo en el prompt. */
 async function hxLoraInfo(name) {
   let info = HX.infoCache[name];
@@ -2387,10 +2502,7 @@ async function hxLoraInfo(name) {
     srcLine.append(document.createTextNode(' · '), a);
   }
 
-  if (info.trigger) {
-    body.append(el('div', 'label', 'Trigger del personaje'));
-    body.append(chips([info.trigger], (t) => { addToPrompt(t); toast('Agregado al prompt', 'ok'); }, 'Insertar en el prompt'));
-  }
+  body.append(hxTriggerEditor(info, m));
 
   const addTag = (t) => { addToPrompt(t); toast('Agregado: ' + t, 'ok'); };
   if (top.length || baseTags.length || genTags.length) {

@@ -83,6 +83,10 @@ svg { width: 1.15em; height: 1.15em; display: block; }
 .lora-chip .triggers { grid-column: 2 / 4; display: flex; flex-wrap: wrap; gap: 4px; }
 .lora-chip .triggers button { border: 1px solid var(--line); background: var(--bg-2); border-radius: 999px; padding: 1px 8px; font-size: 11px; color: var(--muted); }
 .lora-chip .triggers button:hover { color: var(--text); border-color: var(--accent); }
+/* trigger chip: outlined = not in the prompt, filled = in the prompt, dashed = unknown trigger */
+.lora-chip .triggers button.trig { border-color: var(--accent); color: var(--text); font-weight: 600; }
+.lora-chip .triggers button.trig.on { background: var(--accent); color: #fff; }
+.lora-chip .triggers button.trig.empty { border-style: dashed; border-color: var(--line); color: var(--faint); font-weight: 400; }
 
 textarea, input[type=text], input[type=number], input[type=search], select {
   width: 100%; background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--r-sm); padding: 10px 12px; outline: none; transition: border-color .15s, box-shadow .15s;

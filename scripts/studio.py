@@ -20,6 +20,9 @@ Registers on app start:
   GET  /studio/api/video-models         -> Wan 2.2 I2V files detected (high/low checkpoints, umt5, VAE, LoRA)
   GET  /studio/api/video/latest?after=  -> newest video Neo saved after `after` (epoch s); the API
                                            itself never returns the video path
+  GET  /studio/api/lora-tags            -> {"loras": {name: {trigger, trigger_source, tags, ...}}}
+  GET  /studio/api/lora-info?name=      -> ficha de una LoRA (trigger, tags clasificados, base)
+  POST /studio/api/lora-trigger         -> guarda/borra el trigger elegido por el usuario en lora_triggers.json
 
 Works on reForge and on Forge Neo (detected at runtime; see _neo_main_entry and studio.js loadVaes).
 
@@ -61,8 +64,11 @@ CHARACTERS_CANDIDATES = [
 ]
 PREVIEW_EXTS = [".preview.png", ".preview.jpg", ".preview.jpeg", ".preview.webp", ".png", ".jpg", ".jpeg", ".webp"]
 
+LORA_TRIGGERS_FILE = os.path.join(EXT_DIR, "lora_triggers.json")  # triggers curados / elegidos por el usuario
+
 _presets_lock = threading.Lock()
 _lora_names_lock = threading.Lock()
+_lora_triggers_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------- model paths
@@ -207,6 +213,27 @@ def _save_lora_names(names: dict):
 class LoraNameBody(BaseModel):
     name: str          # LoRA name as used in <lora:name:w> (key; never changes)
     display: str = ""  # new visible name; empty -> back to the original
+
+
+class LoraTriggerBody(BaseModel):
+    """Body de POST /studio/api/lora-trigger.
+
+    - name:    nombre de la LoRA tal como va en <lora:name:w>.
+    - trigger: palabra(s) que activan la LoRA. "" con clear=False = "esta LoRA no usa trigger"
+               (sliders), y bloquea la deteccion automatica.
+    - clear:   True borra el trigger guardado y vuelve a la deteccion automatica.
+    """
+    name: str
+    trigger: str = ""
+    clear: bool = False
+
+
+def _save_lora_triggers(data: dict):
+    """Escritura atomica (tmp + replace) de lora_triggers.json; mismo patron que _save_lora_names."""
+    tmp = LORA_TRIGGERS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, LORA_TRIGGERS_FILE)
 
 
 class SwitchBody(BaseModel):
@@ -488,7 +515,8 @@ def _model_profile(path: str, name: str) -> dict:
 
 
 def _curated():
-    path = os.path.join(EXT_DIR, "lora_triggers.json")
+    """Lee lora_triggers.json: {stem: {"trigger", "tags", "source"}}. Falta o corrupto -> {}."""
+    path = LORA_TRIGGERS_FILE
     if not os.path.isfile(path):
         return {}
     try:
@@ -573,6 +601,49 @@ def _classify_tags(tags, num_images=0):
     return groups["clave"][:40] + groups["base"][:20] + groups["generico"][:20]
 
 
+# Tags booru muy frecuentes: aunque esten en ~todas las imagenes del dataset no son el trigger.
+_COMMON_TAGS = {
+    "1girl", "1boy", "2girls", "solo", "solo focus", "monochrome", "greyscale", "breasts",
+    "large breasts", "huge breasts", "medium breasts", "small breasts", "nude", "blush", "smile",
+    "simple background", "white background", "hetero", "ass", "thighs", "thick thighs",
+    "looking at viewer", "open mouth", "long hair", "short hair", "female", "male", "highres",
+    "absurdres", "comic", "english text", "uncensored", "censored", "nipples", "pussy", "penis",
+}
+
+
+def _auto_trigger(tags, num_images=0):
+    """Adivina el trigger de una LoRA a partir de ss_tag_frequency.
+
+    Los entrenadores ponen el trigger en todas (o casi todas) las imagenes, asi que se toma el
+    tag mas frecuente que este en >=90% de ellas y no sea un tag booru comun ni de apariencia.
+
+    @param tags: lista [{'tag','count'}] (salida de _tag_counts, en cualquier orden).
+    @param num_images: ss_num_train_images; se usa solo si cuadra con el conteo maximo
+                       (con repeats viene inflado), igual que en _classify_tags.
+    @return: el trigger, o "" si ningun tag califica (p.ej. LoRAs de estilo sin trigger).
+    """
+    if not tags:
+        return ""
+    top = max(t["count"] for t in tags)
+    n = top
+    try:
+        ni = int(num_images or 0)
+        if top <= ni <= top * 1.05:
+            n = ni
+    except Exception:
+        pass
+    if n < 5:  # dataset diminuto o conteos falsos: no hay base estadistica
+        return ""
+    for t in sorted(tags, key=lambda x: -x["count"]):
+        if t["count"] < n * 0.9:
+            break
+        tag = t["tag"].strip()
+        if tag.lower() in _COMMON_TAGS or _GENERIC_TAG_RE.search(tag):
+            continue
+        return tag
+    return ""
+
+
 def _title_tag(raw: str):
     """`c_yunli (honkai star rail)_nbe11_xl` -> `yunli (honkai star rail)`."""
     t = str(raw or "").strip()
@@ -621,52 +692,74 @@ def _resolve_net(name: str):
 
 
 def _lora_payload(net):
+    """Ficha de una LoRA para la UI: trigger, tags clasificados, base y enlaces.
+
+    Prioridad del trigger (campo `trigger_source`):
+      usuario   -> clave "trigger" en lora_triggers.json (aunque sea "": "sin trigger" a proposito)
+      personaje -> characters.json
+      metadata  -> _auto_trigger sobre ss_tag_frequency
+      titulo / archivo -> adivinado de modelspec.title o del nombre del archivo (poco fiable:
+                  la UI no lo auto-inserta en el prompt)
+      none      -> sin trigger
+    Los tags salen de la metadata; si no hay, del curado, titulo o nombre (`source`).
+    """
     stem = os.path.splitext(os.path.basename(net.filename))[0]
     md_net = getattr(net, "metadata", None) or {}
     md_file = _st_metadata(net.filename)
     md = {**md_net, **md_file}  # el archivo manda sobre lo que cachea el backend
 
-    tags = [t for t in _tag_counts(md.get("ss_tag_frequency") or md.get("ss_tag_frequency_") or md.get("tag_frequency")) if t["tag"]]
-    tags = _classify_tags(tags, md.get("ss_num_train_images"))
+    raw_tags = [t for t in _tag_counts(md.get("ss_tag_frequency") or md.get("ss_tag_frequency_") or md.get("tag_frequency")) if t["tag"]]
+    tags = _classify_tags(raw_tags, md.get("ss_num_train_images"))
     origen = "metadata" if tags else ""
     extra_links = []
+    cur = _curated_for(stem) or {}
 
     chars, _ = _characters_data()
-    trigger, cname = "", ""
+    trigger, trigger_src, cname = "", "", ""
     for key, c in chars.items():
         if not isinstance(c, dict):
             continue
         alias = os.path.splitext(os.path.basename(str(c.get("file", ""))))[0]
         if alias and (alias == stem or c.get("alias") == net.name):
-            trigger = str(c.get("trigger") or "")
             cname = str(c.get("name") or key)
+            if c.get("trigger"):
+                trigger, trigger_src = str(c["trigger"]), "personaje"
             break
 
-    if not tags:
-        cur = _curated_for(stem)
-        if cur:
-            tags = [{"tag": str(t), "count": 0} for t in (cur.get("tags") or []) if str(t).strip()]
-            trigger = trigger or str(cur.get("trigger") or "")
+    if "trigger" in cur:  # el usuario manda, incluso con "" (sliders sin trigger)
+        trigger, trigger_src = str(cur.get("trigger") or "").strip(), "usuario"
+
+    if not trigger_src and raw_tags:
+        auto = _auto_trigger(raw_tags, md.get("ss_num_train_images"))
+        if auto:
+            trigger, trigger_src = auto, "metadata"
+
+    if not tags and cur:
+        tags = [{"tag": str(t), "count": 0} for t in (cur.get("tags") or []) if str(t).strip()]
+        if tags:
             origen = "curado"
-            if cur.get("source"):
-                extra_links.append(str(cur["source"]))
+        if cur.get("source"):
+            extra_links.append(str(cur["source"]))
 
     if not tags:
         tt = _title_tag(md.get("modelspec.title"))
         if tt:
             tags = [{"tag": tt, "count": 0}]
-            trigger = trigger or tt
             origen = "titulo"
+            if not trigger_src:
+                trigger, trigger_src = tt, "titulo"
 
     if not tags:
         ft = _filename_tag(stem)
         if ft:
             tags = [{"tag": ft, "count": 0}]
-            trigger = trigger or ft
             origen = "archivo"
+            if not trigger_src:
+                trigger, trigger_src = ft, "archivo"
 
-    if trigger and not any(t["tag"].lower() == trigger.lower() for t in tags):
-        tags.insert(0, {"tag": trigger, "count": 0})
+    if trigger:
+        # el trigger siempre primero, sin duplicarlo
+        tags = [{"tag": trigger, "count": 0, "kind": "trigger"}] + [t for t in tags if t["tag"].lower() != trigger.lower()]
 
     base = md.get("ss_base_model_version") or md.get("modelspec.architecture") or ""
     desc = str(md.get("modelspec.description") or "")[:400]
@@ -679,6 +772,7 @@ def _lora_payload(net):
         "description": desc,
         "character": cname,
         "trigger": trigger,
+        "trigger_source": trigger_src or "none",
         "tags": tags,
         "has_meta": bool(tags),
         "source": origen or "none",
@@ -939,7 +1033,8 @@ def on_app_started(_demo, app: FastAPI):
         for net in list(nets.available_networks.values()):
             try:
                 info = _lora_payload(net)
-                out[net.name] = {"trigger": info["trigger"], "tags": [t["tag"] for t in info["tags"]],
+                out[net.name] = {"trigger": info["trigger"], "trigger_source": info["trigger_source"],
+                                 "tags": [t["tag"] for t in info["tags"]],
                                  "source": info["source"], "link": info["links"][:1]}
             except Exception:
                 continue
@@ -948,6 +1043,35 @@ def on_app_started(_demo, app: FastAPI):
     @app.get("/studio/api/lora-info")
     async def lora_info(name: str):
         return _lora_info_payload(name)
+
+    @app.post("/studio/api/lora-trigger")
+    async def set_lora_trigger(body: LoraTriggerBody):
+        """
+        Guarda el trigger elegido por el usuario en lora_triggers.json (clave = nombre del archivo
+        sin extension), conservando los tags/source curados que hubiera.
+
+        @param body: LoraTriggerBody (name, trigger, clear).
+        @return: la ficha actualizada de la LoRA (mismo formato que /studio/api/lora-info).
+        """
+        net = _resolve_net(body.name)
+        if net is None:
+            raise HTTPException(404, "LoRA no encontrada")
+        stem = os.path.splitext(os.path.basename(net.filename))[0]
+        trig = re.sub(r"\s+", " ", body.trigger.replace(",", " ")).strip()[:120]  # una sola pieza del prompt
+        with _lora_triggers_lock:
+            data = _curated()
+            key = stem if stem in data or stem.lower() not in data else stem.lower()
+            entry = dict(data.get(key) or {})
+            if body.clear:
+                entry.pop("trigger", None)
+            else:
+                entry["trigger"] = trig
+            if entry:
+                data[key] = entry
+            else:
+                data.pop(key, None)
+            _save_lora_triggers(data)
+        return _lora_payload(net)
 
     @app.post("/studio/api/delete-lora")
     async def delete_lora(body: DeleteLoraBody):
