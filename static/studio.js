@@ -1451,7 +1451,7 @@ function renderLightbox() {
   else { v.pause(); v.removeAttribute('src'); $('#lb-img').src = recURL(r); }
   // image-only actions make no sense on a video record
   $$('.lb-img-only').forEach((x) => { x.hidden = isVid; });
-  ['#lb-base', '#lb-animate', '#lb-saveconfig', '#lb-cover'].forEach((s) => { $(s).hidden = isVid; });
+  ['#lb-base', '#lb-animate', '#lb-saveconfig', '#lb-cover', '#lb-prompt'].forEach((s) => { $(s).hidden = isVid; });
   $('#lb-lastframe').hidden = !isVid;
   $('#lb-fix').hidden = isVid || !S.hasAD;
   $('#lb-prev').hidden = LB.i <= 0; $('#lb-next').hidden = LB.i >= LB.list.length - 1;
@@ -1484,6 +1484,13 @@ function bindLightbox() {
     const r = LB.list[LB.i]; closeLightbox();
     if (r.kind === 'video') { reuseVideoParams(r); return; }
     await applySettings({ ...r.params, checkpoint: r.model, vae: r.vae }, true); showView('generate'); toast('Parámetros cargados.', 'ok');
+  };
+  $('#lb-prompt').onclick = () => {
+    const r = LB.list[LB.i]; closeLightbox();
+    // Older records may lack params.prompt: fall back to the saved infotext.
+    let { prompt, negative } = r.params || {};
+    if (prompt === undefined && r.infotext) ({ prompt, negative } = infotextToSettings(parseInfotext(r.infotext)));
+    applyPromptOnly(prompt, negative);
   };
   $('#lb-seed').onclick = () => {
     const r = LB.list[LB.i];
@@ -1568,6 +1575,18 @@ const CONFIG_KEYS = ['prompt', 'negative', 'aspect', 'width', 'height', 'quality
 function snapshot(src) { const o = {}; CONFIG_KEYS.forEach((k) => { if (src[k] !== undefined) o[k] = JSON.parse(JSON.stringify(src[k])); }); return o; }
 
 /** Apply saved settings; optionally switch checkpoint/VAE when they differ. */
+/**
+ * Load only the prompt and negative prompt into Generate.
+ * Model, size, sampler, steps, CFG, seed and LoRAs keep their current values.
+ * @param {string} prompt  positive prompt (LoRA tags already stripped)
+ * @param {string} [negative]  negative prompt; left unchanged when undefined
+ */
+function applyPromptOnly(prompt, negative) {
+  S.st.prompt = prompt || '';
+  if (negative !== undefined) S.st.negative = negative;
+  syncUI(); persist(); showView('generate');
+  toast('Prompt cargado (ajustes sin cambios).', 'ok');
+}
 async function applySettings(cfg, switchModel) {
   const snap = snapshot(cfg);
   if (snap.seed === undefined) snap.seed = -1;
@@ -2179,6 +2198,7 @@ function bindPngInfo() {
   file.onchange = (e) => { const f = e.target.files[0]; if (f) showPngInfo(f); e.target.value = ''; };
   $('#pi-other').onclick = () => file.click();
   $('#pi-send').onclick = async () => { if (!S.pngInfo?.parsed) return; await applySettings(infotextToSettings(S.pngInfo.parsed), true); showView('generate'); toast('Parámetros enviados a Generar.', 'ok'); };
+  $('#pi-prompt').onclick = () => { if (!S.pngInfo?.parsed) return; const c = infotextToSettings(S.pngInfo.parsed); applyPromptOnly(c.prompt, c.negative); };
   $('#pi-base').onclick = () => { if (S.pngInfo) setBase(S.pngInfo.blob, 'Desde PNG Info'); };
   $('#pi-copy').onclick = () => { if (S.pngInfo?.parsed) copyText(S.pngInfo.parsed.raw, 'Parámetros copiados'); };
 }
