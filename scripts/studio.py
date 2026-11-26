@@ -236,6 +236,15 @@ def _save_lora_triggers(data: dict):
     os.replace(tmp, LORA_TRIGGERS_FILE)
 
 
+class NsfwClassifyBody(BaseModel):
+    """Body de POST /studio/api/nsfw-classify.
+
+    - items: una entrada por imagen: {"infotext": str, "prompt": str}.
+    """
+
+    items: list[dict] = []
+
+
 class SwitchBody(BaseModel):
     title: str  # checkpoint title as listed by /sdapi/v1/sd-models
     # Forge Neo only: VAE / text-encoder files (names or paths) to load with the checkpoint.
@@ -993,6 +1002,26 @@ def on_app_started(_demo, app: FastAPI):
             raise HTTPException(404, "no video written after the job started")
         media = "video/webm" if path.lower().endswith(".webm") else "video/x-matroska" if path.lower().endswith(".mkv") else "video/mp4"
         return FileResponse(path, media_type=media, headers={"Cache-Control": "no-store", "X-Video-Name": quote(os.path.basename(path))})
+
+    @app.post("/studio/api/nsfw-classify")
+    async def nsfw_classify(body: NsfwClassifyBody):
+        """
+        Clasifica imagenes de la galeria con el mismo filtro que usa Forge al guardar.
+
+        Devuelve {"nsfw": [bool, ...]} en el orden de `items`. Del infotext solo cuenta el prompt
+        positivo; `prompt` se usa cuando la imagen no tiene infotext. 501 si el servidor no trae
+        modules/nsfw_router.py (reForge).
+        """
+        try:
+            from modules import nsfw_router
+        except ImportError:
+            raise HTTPException(501, "el filtro NSFW solo existe en Forge Neo")
+
+        result = []
+        for item in body.items:
+            text = nsfw_router.positive_from_infotext(item.get("infotext")) or str(item.get("prompt") or "")
+            result.append(nsfw_router.is_nsfw(text))
+        return {"nsfw": result}
 
     # static last, so the /studio/api/* routes above take priority
     class DeleteLoraBody(BaseModel):

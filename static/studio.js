@@ -1549,10 +1549,32 @@ function bindCompare() {
 }
 
 /* ======================================================================= gallery */
+/**
+ * Keep only the history records matching the SFW/NSFW chip.
+ * The server classifies them with the same prompt filter Forge applies when saving.
+ * @param {object[]} records  history records
+ * @param {'all'|'sfw'|'nsfw'} rating
+ * @returns {Promise<object[]>} filtered records; all of them if the server cannot classify
+ */
+async function filterByRating(records, rating) {
+  if (rating === 'all' || !records.length) return records;
+  const items = records.map((r) => ({ infotext: r.infotext || '', prompt: r.params?.prompt || '' }));
+  try {
+    const { nsfw } = await api('/studio/api/nsfw-classify', { items });
+    return records.filter((_, i) => nsfw[i] === (rating === 'nsfw'));
+  } catch (e) {
+    toast('No se pudo filtrar NSFW: ' + e.message);
+    return records;
+  }
+}
+let galleryRender = 0; // only the newest render may paint (the filter is asynchronous)
 async function renderGallery() {
+  const render = ++galleryRender;
   const all = (await DB.all()).sort((a, b) => b.created - a.created);
   const onlyFav = $('#only-favs').checked;
-  const list = onlyFav ? all.filter((r) => r.fav) : all;
+  const rating = $('#gallery-rating .active')?.dataset.rating || 'all';
+  const list = await filterByRating(onlyFav ? all.filter((r) => r.fav) : all, rating);
+  if (render !== galleryRender) return;
   const g = $('#gallery'); g.innerHTML = '';
   list.forEach((r) => g.append(thumb(r, list)));
   $('#gallery-empty').hidden = list.length > 0;
@@ -2236,6 +2258,10 @@ function bindGlobal() {
     }
   });
   $('#only-favs').onchange = renderGallery;
+  $$('#gallery-rating .chip').forEach((b) => b.onclick = () => {
+    $$('#gallery-rating .chip').forEach((c) => c.classList.toggle('active', c === b));
+    renderGallery();
+  });
   $('#upload').onchange = (e) => { handleUpload(e.target.files[0]); e.target.value = ''; };
   $$('.refresh-lists').forEach((b) => { b.onclick = refreshLists; });
   $('#lora-search-page').oninput = (e) => renderLoraGrid($('#lora-grid-page'), e.target.value);
