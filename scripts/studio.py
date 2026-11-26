@@ -326,16 +326,19 @@ def _video_dir() -> str:
 
 def _latest_video(after: float):
     """Newest video file in _video_dir() modified at or after `after` (epoch seconds), or None."""
-    folder = _video_dir()
-    if not os.path.isdir(folder):
-        return None
+    regular = _video_dir()
+    # modules/nsfw_router.py may redirect a video to <parent>/NSFW/<folder>
+    parent, name = os.path.split(regular)
     best, best_t = None, after
-    with os.scandir(folder) as it:
-        for e in it:
-            if e.is_file() and e.name.lower().endswith(VIDEO_EXTS):
-                t = e.stat().st_mtime
-                if t >= best_t:
-                    best, best_t = e.path, t
+    for folder in (regular, os.path.join(parent, "NSFW", name)):
+        if not os.path.isdir(folder):
+            continue
+        with os.scandir(folder) as it:
+            for e in it:
+                if e.is_file() and e.name.lower().endswith(VIDEO_EXTS):
+                    t = e.stat().st_mtime
+                    if t >= best_t:
+                        best, best_t = e.path, t
     return best
 
 
