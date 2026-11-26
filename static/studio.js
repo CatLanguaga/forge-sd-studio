@@ -145,7 +145,7 @@ function VID_DEFAULTS() {
 }
 const ADV_KEYS = ['sampler', 'scheduler', 'steps', 'cfg', 'clip', 'subseed', 'subseedStrength', 'hrScale', 'hrDenoise', 'hrSteps', 'adDenoise', 'adConfidence'];
 const VID_ADV_KEYS = ['vidSteps', 'vidShift', 'vidLora', 'vidCfg'];
-const KIND_LABEL = { txt2img: 'Generar', img2img: 'Transformar', upscale: 'Upscale x2', refine: 'Refinar', fix: 'Caras/manos', variation: 'Variación', zone: 'Zona', upload: 'Subida', video: 'Video' };
+const KIND_LABEL = { txt2img: 'Generar', img2img: 'Transformar', upscale: 'Upscale x2', refine: 'Refinar', fix: 'Caras/manos', variation: 'Variación', zone: 'Zona', upload: 'Subida', video: 'Video', api: 'Por API' };
 /** Wan output size per quality: target pixel area (long×short side of the 16:9 reference). */
 const VID_RES = { 480: 832 * 480, 576: 1024 * 576, 720: 1280 * 720 };
 const VID_FPS = 16; // fixed in Forge Neo (modules/images.py save_video)
@@ -1592,6 +1592,61 @@ async function handleUpload(file) {
   openLightbox([r], 0);
 }
 
+/* ======================================================================= API inbox */
+/**
+ * Import images generated through the API by other clients (the forge-imagen skill, another AI,
+ * scripts) into "Mis creaciones".
+ *
+ * Backend: scripts/inbox.py writes every API job's images to extensions/sd-studio/inbox/ during
+ * postprocess, before the HTTP response is built, so images whose client died are kept too.
+ * Studio itself generates through the API, so its own images land there as well: an item whose
+ * infotext already exists in IndexedDB is only acknowledged (deleted), not imported again.
+ *
+ * Race: the file appears before Studio receives its own response. While a Studio job is queued or
+ * running, files younger than INBOX_GRACE_MS are left for a later poll, when the record exists.
+ * Every processed name is acknowledged so the server deletes it.
+ * @returns {Promise<number>} images added to the gallery
+ */
+const INBOX_GRACE_MS = 30000;
+let inboxBusy = false;
+async function importInbox() {
+  if (inboxBusy || !S.apiOk) return 0;
+  inboxBusy = true;
+  let added = 0;
+  try {
+    const items = await api('/studio/api/inbox');
+    if (!Array.isArray(items) || !items.length) return 0;
+    const busy = !!(S.running || S.queue.length);
+    const known = new Set((await DB.all()).map((r) => r.infotext).filter(Boolean));
+    const done = [];
+    for (const it of items) {
+      if (busy && Date.now() - it.created < INBOX_GRACE_MS) continue;
+      try {
+        const resp = await fetch('/studio/api/inbox/file?name=' + encodeURIComponent(it.name));
+        if (resp.status === 404) { done.push(it.name); continue; }
+        if (!resp.ok) continue;
+        const blob = await resp.blob();
+        const parsed = await readImageInfo(blob);
+        const infotext = parsed?.raw || '';
+        if (infotext && known.has(infotext)) { done.push(it.name); continue; }
+        const { w, h } = await imgSize(blob);
+        const cfg = parsed ? infotextToSettings(parsed) : {};
+        const params = { ...DEFAULTS, prompt: '', loras: [], width: w, height: h, ...snapshot(cfg) };
+        await DB.put({ id: uid(), created: it.created, kind: 'api', blob, w, h, seed: cfg.seed ?? -1, model: cfg.checkpoint || S.model, vae: cfg.vae || 'Automatic', infotext, params, parent: null, fav: false });
+        if (infotext) known.add(infotext);
+        done.push(it.name); added++;
+      } catch (e) { console.warn('inbox import', it.name, e); }
+    }
+    if (done.length) await api('/studio/api/inbox/ack', { names: done });
+    if (added) {
+      toast(added === 1 ? '1 imagen nueva por API en Creaciones' : `${added} imágenes nuevas por API en Creaciones`, 'ok');
+      if ($('#view-gallery')?.classList.contains('active')) renderGallery();
+    }
+  } catch { /* server without the inbox routes or offline: retry on next poll */ }
+  finally { inboxBusy = false; }
+  return added;
+}
+
 /* ======================================================================= configs (server-side presets) */
 const CONFIG_KEYS = ['prompt', 'negative', 'aspect', 'width', 'height', 'quality', 'count', 'seed', 'sampler', 'scheduler', 'steps', 'cfg', 'clip', 'hires', 'hrScale', 'hrDenoise', 'hrSteps', 'hrUpscaler', 'adetailer', 'adDenoise', 'adConfidence', 'subseed', 'subseedStrength', 'loras', 'vae'];
 function snapshot(src) { const o = {}; CONFIG_KEYS.forEach((k) => { if (src[k] !== undefined) o[k] = JSON.parse(JSON.stringify(src[k])); }); return o; }
@@ -2232,7 +2287,7 @@ function showView(v) {
   // Generate and Video share the "Sesión" feed: move that column into whichever is shown.
   if (v === 'generate' || v === 'video') { const view = $('#view-' + v), res = $('#results'); if (res.parentElement !== view) view.append(res); }
   if (v === 'video') { syncVideoUI(); loadVideoModels(); }
-  if (v === 'gallery') renderGallery();
+  if (v === 'gallery') { renderGallery(); importInbox(); }
   if (v === 'configs') renderConfigs();
   if (v === 'models') renderModelsPage();
 }
@@ -2289,6 +2344,8 @@ function bindGlobal() {
   syncUI(); syncVideoUI(); setStatus();
   await loadServer();
   setInterval(async () => { if (!S.apiOk) await loadServer(); }, 5000);
+  importInbox();
+  setInterval(() => { if (document.visibilityState === 'visible') importInbox(); }, 8000);
 })();
 /* ==============================================================================
    Hermes: biblioteca de personajes (characters.json) + palabras clave de LoRAs

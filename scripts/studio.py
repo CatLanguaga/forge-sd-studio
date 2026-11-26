@@ -1180,15 +1180,18 @@ def on_app_started(_demo, app: FastAPI):
         print(f"[sd-studio] liberar memoria: {before} -> {after} MB (freed={freed})", flush=True)
         return {"ok": True, "before_mb": before, "after_mb": after, "freed_mb": freed}
 
-    try:
-        import importlib.util as _ilu
-        _spec = _ilu.spec_from_file_location("sdstudio_drive", os.path.join(EXT_DIR, "scripts", "drive.py"))
-        if _spec and _spec.loader:
-            _drive = _ilu.module_from_spec(_spec)
-            _spec.loader.exec_module(_drive)
-            _drive.register(app)
-    except Exception as _exc:
-        print(f"[sd-studio] drive no disponible: {_exc}", flush=True)
+    # Sub-modules with their own routes (drive: Google Drive; inbox: API images -> "Mis creaciones").
+    # Loaded here so their routes are registered before the static mount below.
+    import importlib.util as _ilu
+    for _mod in ("drive", "inbox"):
+        try:
+            _spec = _ilu.spec_from_file_location(f"sdstudio_{_mod}", os.path.join(EXT_DIR, "scripts", f"{_mod}.py"))
+            if _spec and _spec.loader:
+                _m = _ilu.module_from_spec(_spec)
+                _spec.loader.exec_module(_m)
+                _m.register(app)
+        except Exception as _exc:
+            print(f"[sd-studio] {_mod} no disponible: {_exc}", flush=True)
 
     app.mount("/studio", StaticFiles(directory=STATIC_DIR, html=True), name="sd-studio")
 
