@@ -97,10 +97,77 @@ const urlCache = new Map();
 function recURL(r) { if (!urlCache.has(r.id)) urlCache.set(r.id, URL.createObjectURL(r.blob)); return urlCache.get(r.id); }
 /** Object URL of an image to show for a record: the poster frame for videos, the file itself otherwise. */
 function thumbURL(r) {
+  if (r.thumb) {
+    const k = r.id + ':thumb';
+    if (!urlCache.has(k)) urlCache.set(k, URL.createObjectURL(r.thumb));
+    return urlCache.get(k);
+  }
   if (r.kind !== 'video' || !r.poster) return recURL(r);
   const k = r.id + ':poster';
   if (!urlCache.has(k)) urlCache.set(k, URL.createObjectURL(r.poster));
   return urlCache.get(k);
+}
+
+/* ----------------------------------------------------------------------- thumbnails
+ * Grids used to show every record's full PNG (1-3 MB, 1024+ px each): opening "Creaciones"
+ * decoded the whole history at once. Now each record gets a small WebP (`r.thumb`, saved in
+ * IndexedDB) the first time its card gets near the viewport; later visits show it right away.
+ */
+const THUMB_W = 384;      // thumbnail width in px (cards are ~200-300 px wide, room for HiDPI)
+const THUMB_JOBS = 3;     // thumbnails generated at the same time
+const thumbWait = [];     // pending { r, img } jobs, in the order their cards became visible
+let thumbBusy = 0;
+
+/**
+ * Build the small WebP preview of a record.
+ * @param {object} r  history record (uses the video poster when there is one)
+ * @returns {Promise<Blob|null>} null when the image is already small or cannot be decoded
+ */
+async function makeThumb(r) {
+  const src = r.kind === 'video' ? r.poster : r.blob;
+  if (!src) return null;
+  try {
+    const full = await createImageBitmap(src);
+    if (full.width <= THUMB_W) { full.close(); return null; } // already small: show the file itself
+    const w = THUMB_W, h = Math.round(full.height * THUMB_W / full.width);
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    const ctx = c.getContext('2d'); ctx.imageSmoothingQuality = 'high'; ctx.drawImage(full, 0, 0, w, h);
+    full.close();
+    return await new Promise((res) => c.toBlob(res, 'image/webp', 0.82));
+  } catch { return null; }
+}
+/** Run queued thumbnail jobs, at most THUMB_JOBS at a time. */
+function pumpThumbs() {
+  while (thumbBusy < THUMB_JOBS && thumbWait.length) {
+    const { r, img } = thumbWait.shift();
+    if (!img.isConnected) continue; // the grid was re-rendered meanwhile
+    thumbBusy++;
+    (async () => {
+      const t = r.thumb || await makeThumb(r);
+      if (t && !r.thumb) { r.thumb = t; DB.put(r).catch(() => {}); }
+      if (!t) r.thumb = null; // "no thumbnail" (small or undecodable): don't retry this session
+      img.src = thumbURL(r);
+    })().finally(() => { thumbBusy--; pumpThumbs(); });
+  }
+}
+const thumbObserver = new IntersectionObserver((entries) => {
+  entries.forEach((e) => {
+    if (!e.isIntersecting) return;
+    thumbObserver.unobserve(e.target);
+    thumbWait.push({ r: e.target._rec, img: e.target });
+  });
+  pumpThumbs();
+}, { rootMargin: '600px 0px' });
+/**
+ * Point `img` at the record's thumbnail. When it has none yet, it is made once the image gets
+ * near the viewport, so grids never decode the full file.
+ * @param {HTMLImageElement} img
+ * @param {object} r  history record
+ */
+function setThumb(img, r) {
+  if (r.thumb || r.thumb === null) { img.src = thumbURL(r); return; }
+  if (r.w && r.h) img.style.aspectRatio = `${r.w} / ${r.h}`; // keeps the masonry stable while empty
+  img._rec = r; thumbObserver.observe(img);
 }
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
@@ -768,7 +835,7 @@ function openPicker(kind, onPick) {
         const list = all.sort((a, b) => b.created - a.created).filter((r) => r.kind !== 'video' && (!f || (r.params?.prompt || '').toLowerCase().includes(f)));
         if (!list.length) grid.append(el('div', 'muted', 'No hay imágenes en el historial.'));
         list.forEach((r) => {
-          const t = el('div', 'thumb-card'); const img = el('img'); img.src = recURL(r); img.loading = 'lazy'; t.append(img);
+          const t = el('div', 'thumb-card'); const img = el('img'); img.decoding = 'async'; setThumb(img, r); t.append(img);
           t.onclick = () => { m.hidden = true; (onPick || ((b) => setBase(b, 'De mis creaciones')))(r.blob); };
           grid.append(t);
         });
@@ -1133,7 +1200,7 @@ function fillTask(job) {
 
 function thumb(r, list) {
   const t = el('div', 'thumb-card'); t.dataset.id = r.id;
-  const img = el('img'); img.src = thumbURL(r); img.alt = ''; img.loading = 'lazy'; t.append(img);
+  const img = el('img'); img.alt = ''; img.decoding = 'async'; setThumb(img, r); t.append(img);
   const badges = el('div', 'badges');
   if (r.kind === 'video') badges.append(el('span', 'badge', `▶ ${r.frames ? (r.frames / VID_FPS).toFixed(1) + ' s' : 'Video'}`));
   else if (r.kind !== 'txt2img') badges.append(el('span', 'badge', esc(KIND_LABEL[r.kind])));
@@ -1556,27 +1623,38 @@ function bindCompare() {
  * @param {'all'|'sfw'|'nsfw'} rating
  * @returns {Promise<object[]>} filtered records; all of them if the server cannot classify
  */
+const nsfwCache = new Map(); // record id -> boolean; a record's prompt never changes, so each is classified once per session
 async function filterByRating(records, rating) {
   if (rating === 'all' || !records.length) return records;
-  const items = records.map((r) => ({ infotext: r.infotext || '', prompt: r.params?.prompt || '' }));
-  try {
-    const { nsfw } = await api('/studio/api/nsfw-classify', { items });
-    return records.filter((_, i) => nsfw[i] === (rating === 'nsfw'));
-  } catch (e) {
-    toast('No se pudo filtrar NSFW: ' + e.message);
-    return records;
+  const unknown = records.filter((r) => !nsfwCache.has(r.id));
+  if (unknown.length) {
+    const items = unknown.map((r) => ({ infotext: r.infotext || '', prompt: r.params?.prompt || '' }));
+    try {
+      const { nsfw } = await api('/studio/api/nsfw-classify', { items });
+      unknown.forEach((r, i) => nsfwCache.set(r.id, !!nsfw[i]));
+    } catch (e) {
+      toast('No se pudo filtrar NSFW: ' + e.message);
+      return records;
+    }
   }
+  return records.filter((r) => nsfwCache.get(r.id) === (rating === 'nsfw'));
 }
 let galleryRender = 0; // only the newest render may paint (the filter is asynchronous)
+/**
+ * Paint "Mis creaciones". Every card is created at once (cheap: CSS columns need them all to keep
+ * a stable order), but each image loads only near the viewport, as a small thumbnail (setThumb).
+ */
 async function renderGallery() {
   const render = ++galleryRender;
   const all = (await DB.all()).sort((a, b) => b.created - a.created);
   const onlyFav = $('#only-favs').checked;
-  const rating = $('#gallery-rating .active')?.dataset.rating || 'all';
+  const rating = $('#gallery-rating .active')?.dataset.rating || 'sfw';
   const list = await filterByRating(onlyFav ? all.filter((r) => r.fav) : all, rating);
   if (render !== galleryRender) return;
-  const g = $('#gallery'); g.innerHTML = '';
-  list.forEach((r) => g.append(thumb(r, list)));
+  const g = $('#gallery');
+  const frag = document.createDocumentFragment();
+  list.forEach((r) => frag.append(thumb(r, list)));
+  g.replaceChildren(frag);
   $('#gallery-empty').hidden = list.length > 0;
 }
 async function handleUpload(file) {
