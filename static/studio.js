@@ -1516,6 +1516,10 @@ function renderLightbox() {
   $('#lb-img').hidden = isVid; v.hidden = !isVid;
   if (isVid) { if (v.getAttribute('src') !== recURL(r)) { v.src = recURL(r); v.play().catch(() => {}); } }
   else { v.pause(); v.removeAttribute('src'); $('#lb-img').src = recURL(r); }
+  // arrows can land on a sketchy/NSFW neighbour: keep it blurred until clicked (see markSensitive)
+  const stage = $('#lb-stage'), hide = isHiddenSensitive(r);
+  stage.classList.toggle('sensitive', hide);
+  stage.dataset.label = hide ? `${RATING_LABEL[ratingCache.get(r.id)]} · clic para ver` : '';
   // image-only actions make no sense on a video record
   $$('.lb-img-only').forEach((x) => { x.hidden = isVid; });
   ['#lb-base', '#lb-animate', '#lb-saveconfig', '#lb-cover', '#lb-prompt'].forEach((s) => { $(s).hidden = isVid; });
@@ -1527,6 +1531,10 @@ function renderLightbox() {
   $('#lb-seed').disabled = !(r.seed >= 0);
 }
 function bindLightbox() {
+  $('#lb-stage').addEventListener('click', () => {
+    const r = LB.list[LB.i];
+    if (r && $('#lb-stage').classList.contains('sensitive')) { revealRecord(r); renderLightbox(); }
+  });
   $('#lb-prev').onclick = () => { LB.i--; renderLightbox(); };
   $('#lb-next').onclick = () => { LB.i++; renderLightbox(); };
   $('#lb-fav').onclick = () => toggleFav(LB.list[LB.i]);
@@ -1623,21 +1631,78 @@ function bindCompare() {
  * @param {'all'|'sfw'|'nsfw'} rating
  * @returns {Promise<object[]>} filtered records; all of them if the server cannot classify
  */
-const nsfwCache = new Map(); // record id -> boolean; a record's prompt never changes, so each is classified once per session
-async function filterByRating(records, rating) {
-  if (rating === 'all' || !records.length) return records;
-  const unknown = records.filter((r) => !nsfwCache.has(r.id));
-  if (unknown.length) {
-    const items = unknown.map((r) => ({ infotext: r.infotext || '', prompt: r.params?.prompt || '' }));
-    try {
-      const { nsfw } = await api('/studio/api/nsfw-classify', { items });
-      unknown.forEach((r, i) => nsfwCache.set(r.id, !!nsfw[i]));
-    } catch (e) {
-      toast('No se pudo filtrar NSFW: ' + e.message);
-      return records;
-    }
+/* Content rating of each record: 'sfw' | 'sketchy' | 'nsfw' (server: modules/nsfw_router.py rating(),
+ * terms in nsfw_terms.txt and sketchy_terms.txt). A record's prompt never changes, so each one is
+ * classified once per session. */
+const ratingCache = new Map();
+/* Records the user clicked to unblur in this session. Never persisted: Studio is opened at work,
+ * so every new session starts with everything sensitive blurred again. */
+const revealed = new Set();
+const RATING_LABEL = { sketchy: 'Sketchy', nsfw: 'NSFW' };
+/** "Nublar sensibles" checkbox state (checked on every page load). */
+const blurOn = () => $('#blur-sensitive')?.checked !== false;
+/**
+ * Whether a record must be shown blurred right now.
+ * @param {object} r  history record
+ * @returns {boolean} true for sketchy/NSFW records not revealed while the blur checkbox is on
+ */
+const isHiddenSensitive = (r) => blurOn() && !!RATING_LABEL[ratingCache.get(r.id)] && !revealed.has(r.id);
+/**
+ * Classify the records still missing from ratingCache (one request for all of them).
+ * @param {object[]} records  history records
+ * @returns {Promise<boolean>} false when the server could not classify them
+ */
+async function rateRecords(records) {
+  const unknown = records.filter((r) => !ratingCache.has(r.id));
+  if (!unknown.length) return true;
+  const items = unknown.map((r) => ({ infotext: r.infotext || '', prompt: r.params?.prompt || '' }));
+  try {
+    const res = await api('/studio/api/nsfw-classify', { items });
+    // `rating` is new; an older server only answers `nsfw`
+    unknown.forEach((r, i) => ratingCache.set(r.id, res.rating?.[i] || (res.nsfw?.[i] ? 'nsfw' : 'sfw')));
+    return true;
+  } catch (e) {
+    toast('No se pudo clasificar SFW/Sketchy/NSFW: ' + e.message);
+    return false;
   }
-  return records.filter((r) => nsfwCache.get(r.id) === (rating === 'nsfw'));
+}
+/**
+ * Keep only the history records matching the rating chip.
+ * Every record is classified even for "Todas", because the blur needs to know which are sensitive.
+ * @param {object[]} records  history records
+ * @param {'all'|'sfw'|'sketchy'|'nsfw'} rating  'sfw' also keeps the sketchy ones (they show blurred)
+ * @returns {Promise<object[]>} filtered records; all of them if the server cannot classify
+ */
+async function filterByRating(records, rating) {
+  if (!records.length || !(await rateRecords(records)) || rating === 'all') return records;
+  const keep = rating === 'sfw' ? ['sfw', 'sketchy'] : [rating];
+  return records.filter((r) => keep.includes(ratingCache.get(r.id)));
+}
+/**
+ * Unblur one record for the rest of the session (its gallery cards and the lightbox).
+ * @param {object} r  history record
+ */
+function revealRecord(r) {
+  revealed.add(r.id);
+  $$(`#gallery [data-id="${r.id}"]`).forEach((c) => { c.classList.remove('sensitive'); $('.sensitive-ov', c)?.remove(); });
+}
+/**
+ * Mark a gallery card as sensitive: blurred image + "<rating> · clic para ver" overlay.
+ * The first click unblurs it (and does not open the lightbox); later clicks behave as usual.
+ * Whether it actually looks blurred depends on the checkbox (#gallery.no-blur), so toggling
+ * the checkbox needs no re-render.
+ * @param {HTMLElement} card  element returned by thumb()
+ * @param {object} r  history record
+ */
+function markSensitive(card, r) {
+  const label = RATING_LABEL[ratingCache.get(r.id)];
+  if (!label || revealed.has(r.id)) return;
+  card.classList.add('sensitive');
+  card.append(el('div', 'sensitive-ov', `${label}<small>clic para ver</small>`));
+  card.addEventListener('click', (e) => {
+    if (!card.classList.contains('sensitive') || !blurOn()) return;
+    e.stopImmediatePropagation(); revealRecord(r);
+  }, { capture: true });
 }
 let galleryRender = 0; // only the newest render may paint (the filter is asynchronous)
 /**
@@ -1653,7 +1718,7 @@ async function renderGallery() {
   if (render !== galleryRender) return;
   const g = $('#gallery');
   const frag = document.createDocumentFragment();
-  list.forEach((r) => frag.append(thumb(r, list)));
+  list.forEach((r) => { const t = thumb(r, list); markSensitive(t, r); frag.append(t); });
   g.replaceChildren(frag);
   $('#gallery-empty').hidden = list.length > 0;
 }
@@ -2391,6 +2456,8 @@ function bindGlobal() {
     }
   });
   $('#only-favs').onchange = renderGallery;
+  // CSS does the (un)blurring: no re-render needed
+  $('#blur-sensitive').onchange = () => $('#gallery').classList.toggle('no-blur', !blurOn());
   $$('#gallery-rating .chip').forEach((b) => b.onclick = () => {
     $$('#gallery-rating .chip').forEach((c) => c.classList.toggle('active', c === b));
     renderGallery();

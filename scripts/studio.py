@@ -1008,20 +1008,25 @@ def on_app_started(_demo, app: FastAPI):
         """
         Clasifica imagenes de la galeria con el mismo filtro que usa Forge al guardar.
 
-        Devuelve {"nsfw": [bool, ...]} en el orden de `items`. Del infotext solo cuenta el prompt
-        positivo; `prompt` se usa cuando la imagen no tiene infotext. 501 si el servidor no trae
-        modules/nsfw_router.py (reForge).
+        Devuelve, en el orden de `items`:
+          - "rating": "nsfw" | "sketchy" | "sfw" (sketchy = sugerente, de sketchy_terms.txt;
+            solo sirve para nublarla en la galeria, no cambia donde se guarda)
+          - "nsfw": [bool, ...] (compatibilidad: rating == "nsfw")
+        Del infotext solo cuenta el prompt positivo; `prompt` se usa cuando la imagen no tiene
+        infotext. 501 si el servidor no trae modules/nsfw_router.py (reForge).
         """
         try:
             from modules import nsfw_router
         except ImportError:
             raise HTTPException(501, "el filtro NSFW solo existe en Forge Neo")
 
-        result = []
+        # an older nsfw_router without rating(): only nsfw / sfw
+        rate = getattr(nsfw_router, "rating", None) or (lambda t: "nsfw" if nsfw_router.is_nsfw(t) else "sfw")
+        ratings = []
         for item in body.items:
             text = nsfw_router.positive_from_infotext(item.get("infotext")) or str(item.get("prompt") or "")
-            result.append(nsfw_router.is_nsfw(text))
-        return {"nsfw": result}
+            ratings.append(rate(text))
+        return {"rating": ratings, "nsfw": [r == "nsfw" for r in ratings]}
 
     # static last, so the /studio/api/* routes above take priority
     class DeleteLoraBody(BaseModel):

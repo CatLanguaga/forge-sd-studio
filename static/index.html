@@ -413,11 +413,14 @@
     <div class="page-head">
       <h1>Mis creaciones</h1>
       <div class="page-actions">
-        <div class="chip-toggle" id="gallery-rating" role="group" aria-label="Filtro NSFW">
+        <!-- SFW also lists the Sketchy ones (blurred). Terms: nsfw_terms.txt / sketchy_terms.txt -->
+        <div class="chip-toggle" id="gallery-rating" role="group" aria-label="Filtro de contenido">
           <button type="button" class="chip" data-rating="all">Todas</button>
           <button type="button" class="chip active" data-rating="sfw">SFW</button>
+          <button type="button" class="chip" data-rating="sketchy">Sketchy</button>
           <button type="button" class="chip" data-rating="nsfw">NSFW</button>
         </div>
+        <label class="chip-toggle" title="Nubla las imágenes Sketchy y NSFW; clic en una para verla"><input type="checkbox" id="blur-sensitive" checked> Nublar sensibles</label>
         <label class="chip-toggle"><input type="checkbox" id="only-favs"> Solo favoritas</label>
         <label class="ghost-btn file-btn"><span data-icon="upload"></span> Subir imagen<input type="file" id="upload" accept="image/*" hidden></label>
       </div>

@@ -223,6 +223,17 @@ input[type=checkbox] { accent-color: var(--accent); width: 16px; height: 16px; }
 .lb-stage { display: grid; place-items: center; padding: 24px 64px; min-width: 0; min-height: 0; overflow: hidden; }
 .lb-stage img, .lb-stage video { max-width: 100%; max-height: calc(100vh - 48px); border-radius: 8px; box-shadow: var(--shadow); }
 .lb-stage video { background: #000; }
+/* Sketchy / NSFW blur (studio.js markSensitive). scale() keeps the blurred edges from showing sharp borders. */
+.thumb-card.sensitive img { filter: blur(22px) brightness(.75); transform: scale(1.12); }
+.thumb-card.sensitive .hover-bar, .thumb-card.sensitive .badges { display: none; }
+.thumb-card .sensitive-ov { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; gap: 2px; color: #fff; font-weight: 600; font-size: 14px; text-shadow: 0 1px 4px rgba(0, 0, 0, .7); pointer-events: none; }
+.thumb-card .sensitive-ov small { font-size: 11px; font-weight: 400; opacity: .85; }
+#gallery.no-blur .thumb-card.sensitive img { filter: none; transform: none; }
+#gallery.no-blur .thumb-card.sensitive .hover-bar, #gallery.no-blur .thumb-card.sensitive .badges { display: flex; }
+#gallery.no-blur .sensitive-ov { display: none; }
+.lb-stage { position: relative; }
+.lb-stage.sensitive img { filter: blur(32px) brightness(.7); cursor: pointer; }
+.lb-stage.sensitive::after { content: attr(data-label); position: absolute; inset: 0; display: grid; place-items: center; color: #fff; font-weight: 600; text-shadow: 0 1px 4px rgba(0, 0, 0, .7); pointer-events: none; }
 .lb-close { position: absolute; top: 16px; left: 16px; z-index: 2; }
 .lb-nav { position: absolute; top: 50%; transform: translateY(-50%); width: 44px; height: 64px; border: 0; border-radius: 12px; background: rgba(255, 255, 255, .06); color: #ccc; display: grid; place-items: center; z-index: 2; }
 .lb-nav:hover { background: rgba(255, 255, 255, .12); }
