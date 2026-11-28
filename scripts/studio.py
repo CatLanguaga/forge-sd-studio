@@ -473,6 +473,10 @@ def _detect_arch(md: dict, keys: list, name: str) -> str:
             return "wan"
         if has("conditioner.embedders.1", "lora_te2_", "text_encoder_2", "lora_unet_input_blocks_", "label_emb"):
             return "sdxl"
+        # Diffusers-named UNet keys (lora_unet_down_blocks_*) exist for both SD 1.5 and SDXL. SD 1.5/2 have a
+        # single transformer block per attention (index 0 only); SDXL has 2-10, so any index >= 1 means SDXL.
+        if has("transformer_blocks_1", "transformer_blocks.1"):
+            return "sdxl"
         if has("cond_stage_model.transformer", "lora_unet_down_blocks_"):
             return "sd15"
 
