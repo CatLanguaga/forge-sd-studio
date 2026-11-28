@@ -422,11 +422,45 @@
         </div>
         <label class="chip-toggle" title="Nubla las imágenes Sketchy y NSFW; clic en una para verla"><input type="checkbox" id="blur-sensitive" checked> Nublar sensibles</label>
         <label class="chip-toggle"><input type="checkbox" id="only-favs"> Solo favoritas</label>
+        <button class="ghost-btn" id="gsel-toggle" type="button" title="Elegir varias para borrar o marcar favoritas (Esc para salir)">Seleccionar</button>
         <label class="ghost-btn file-btn"><span data-icon="upload"></span> Subir imagen<input type="file" id="upload" accept="image/*" hidden></label>
       </div>
     </div>
-    <div class="masonry" id="gallery"></div>
+    <!-- Filters: studio.js bindGallery() / applyGalleryFilters(). Kind chips are generated. -->
+    <div class="gallery-filters">
+      <input type="search" id="gf-q" placeholder="Buscar en el prompt…" autocomplete="off">
+      <select id="gf-model" title="Modelo usado"></select>
+      <select id="gf-lora" title="LoRA usada"></select>
+      <div class="chip-toggle" id="gf-origin" role="group" aria-label="Origen">
+        <button type="button" class="chip" data-v="all">Todas</button>
+        <button type="button" class="chip" data-v="studio" title="Generadas desde Studio o subidas">Mías</button>
+        <button type="button" class="chip" data-v="api" title="Generadas por API (skill, scripts, otra IA)">Por API</button>
+      </div>
+      <div class="chip-toggle" id="gf-date" role="group" aria-label="Fecha">
+        <button type="button" class="chip" data-v="all">Siempre</button>
+        <button type="button" class="chip" data-v="today">Hoy</button>
+        <button type="button" class="chip" data-v="7">7 días</button>
+        <button type="button" class="chip" data-v="30">30 días</button>
+      </div>
+      <div class="chip-toggle gf-kinds" id="gf-kinds" role="group" aria-label="Tipo"></div>
+      <span class="gf-tail">
+        <span class="muted" id="gf-count"></span>
+        <button class="link-btn" id="gf-clear" type="button" hidden>Limpiar filtros</button>
+      </span>
+    </div>
+    <div id="gallery"></div>
     <div class="empty" id="gallery-empty" hidden><p>Aún no hay imágenes.</p></div>
+    <!-- Bulk actions, shown in "Seleccionar" mode -->
+    <div class="sel-bar" id="sel-bar" hidden>
+      <b id="sel-n">0 seleccionadas</b>
+      <button class="link-btn" id="sel-all" type="button">Todas las visibles</button>
+      <button class="link-btn" id="sel-none" type="button" data-needs-sel>Ninguna</button>
+      <span class="sel-sep"></span>
+      <button class="ghost-btn" id="sel-fav" type="button" data-needs-sel><span data-icon="star"></span> Favorita</button>
+      <button class="ghost-btn" id="sel-unfav" type="button" data-needs-sel>Quitar favorita</button>
+      <button class="ghost-btn danger" id="sel-delete" type="button" data-needs-sel>Borrar</button>
+      <button class="ghost-btn" id="sel-cancel" type="button">Listo</button>
+    </div>
   </main>
 
   <!-- ============ Models view ============ -->

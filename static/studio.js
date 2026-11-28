@@ -88,9 +88,45 @@ const DB = {
       t.onerror = () => rej(t.error);
     });
   },
-  put(r) { return this.tx('readwrite', (s) => s.put(r)); },
-  del(id) { return this.tx('readwrite', (s) => s.delete(id)); },
-  all() { return this.tx('readonly', (s) => s.getAll()); },
+  /*
+   * In-memory copy of the store (Map id -> record), filled by the first all().
+   * "Creaciones" re-filters on every keystroke/chip; re-reading thousands of records from
+   * IndexedDB each time was the slow part. Records hold Blob references (disk-backed), so the
+   * cache costs little memory. Writes update it synchronously; writes issued while the first
+   * getAll() is still loading are queued in `ops` and replayed on top of its result, because a
+   * readonly getAll() started before a put() never sees that put.
+   */
+  cache: null,
+  loading: null,
+  ops: [],
+  /** Mirror one write into the cache (or queue it while the cache is loading). */
+  note(op, x) {
+    if (this.cache) { if (op === 'put') this.cache.set(x.id, x); else this.cache.delete(x); }
+    else if (this.loading) this.ops.push([op, x]);
+  },
+  put(r) { this.note('put', r); return this.tx('readwrite', (s) => s.put(r)); },
+  del(id) { this.note('del', id); return this.tx('readwrite', (s) => s.delete(id)); },
+  /** Save several records in one transaction. @param {object[]} rs */
+  putMany(rs) { rs.forEach((r) => this.note('put', r)); return this.tx('readwrite', (s) => { rs.forEach((r) => s.put(r)); }); },
+  /** Delete several records in one transaction. @param {string[]} ids */
+  delMany(ids) { ids.forEach((id) => this.note('del', id)); return this.tx('readwrite', (s) => { ids.forEach((id) => s.delete(id)); }); },
+  /**
+   * Every record (unordered). Returns a new array each call; the records themselves are shared
+   * with the cache, so mutate them only together with a put().
+   * @returns {Promise<object[]>}
+   */
+  async all() {
+    if (!this.cache) {
+      this.loading ||= this.tx('readonly', (s) => s.getAll()).then((rows) => {
+        const m = new Map(rows.map((r) => [r.id, r]));
+        this.ops.forEach(([op, x]) => { if (op === 'put') m.set(x.id, x); else m.delete(x); });
+        this.ops = []; this.cache = m; this.loading = null;
+        return m;
+      }, (e) => { this.loading = null; this.ops = []; throw e; }); // let the next call retry
+      await this.loading;
+    }
+    return [...this.cache.values()];
+  },
 };
 const urlCache = new Map();
 /** Object URL of a record's file (PNG, or MP4 for kind 'video'). */
@@ -1547,7 +1583,15 @@ function bindLightbox() {
   $('#lb-delete').onclick = async () => {
     const r = LB.list[LB.i]; await DB.del(r.id);
     $$(`[data-id="${r.id}"]`).forEach((n) => n.remove());
+    forgetRecord(r.id);
+    const gone = LB.i;
     LB.list.splice(LB.i, 1); if (LB.i >= LB.list.length) LB.i--;
+    // Opened from "Creaciones", LB.list is GV.list itself: keep its paging/index consistent.
+    if (LB.list === GV.list) {
+      if (gone < GV.shown) GV.shown--;
+      GV.index = new Map(GV.list.map((x, i) => [x.id, i]));
+      GSEL.ids.delete(r.id);
+    }
     toast('Borrada del historial (el archivo en outputs/ se mantiene).');
     renderLightbox();
   };
@@ -1704,23 +1748,345 @@ function markSensitive(card, r) {
     e.stopImmediatePropagation(); revealRecord(r);
   }, { capture: true });
 }
+/* ----------------------------------------------------------------------- gallery filters
+ * Everything here is derived from fields every record already has (created, kind, model,
+ * params.prompt, params.loras, infotext, fav): no data migration.
+ */
+/**
+ * Filter state of "Mis creaciones". Persisted in localStorage except the search text.
+ * - q: words searched (all of them, case-insensitive) in the prompt + infotext
+ * - model: checkpoint short name ('' = any)       - lora: LoRA name ('' = any)
+ * - kinds: effective kinds (see kindOf); empty = any
+ * - origin: 'all' | 'studio' | 'api'               - date: 'all' | 'today' | '7' | '30' (days)
+ */
+const GF_DEFAULT = { q: '', model: '', lora: '', kinds: [], origin: 'all', date: 'all' };
+const GF = { ...GF_DEFAULT, ...store.get('studio.gallery.filters', {}), q: '' };
+const saveGF = () => { const { q, ...rest } = GF; store.set('studio.gallery.filters', rest); };
+/** Kinds offered as "Tipo" chips ('api' is an origin, it has its own toggle). */
+const KIND_FILTERS = ['txt2img', 'img2img', 'upscale', 'refine', 'fix', 'variation', 'zone', 'upload', 'video'];
+
+/**
+ * Effective kind of a record for the "Tipo" filter. API images are stored with kind 'api', which
+ * says where they came from, not what they are, so it is inferred from their infotext:
+ * "Denoising strength" without "Hires upscale" only appears in img2img.
+ * @param {object} r  history record
+ * @returns {string} a key of KIND_LABEL
+ */
+function kindOf(r) {
+  if (r.kind !== 'api') return r.kind;
+  const t = r.infotext || '';
+  return /Denoising strength:/.test(t) && !/Hires upscale:/.test(t) ? 'img2img' : 'txt2img';
+}
+/** Checkpoint name shown/filtered for a record (no hash, no extension). */
+const modelOf = (r) => shortName(r.model) || '—';
+const loraCache = new Map(); // record id -> Set of LoRA names (records never change their LoRAs)
+/**
+ * LoRAs used by a record: the active ones in params.loras (Studio's own images) plus every
+ * <lora:name:w> tag in the prompt/infotext (uploads and API images have no params.loras).
+ * @param {object} r  history record
+ * @returns {Set<string>}
+ */
+function lorasOf(r) {
+  let s = loraCache.get(r.id);
+  if (s) return s;
+  s = new Set((r.params?.loras || []).filter((l) => l?.name && l.weight !== 0).map((l) => l.name));
+  for (const src of [r.params?.prompt, r.infotext]) for (const m of String(src || '').matchAll(LORA_RE)) s.add(m[1]);
+  loraCache.set(r.id, s);
+  return s;
+}
+/**
+ * First timestamp included by the date filter.
+ * @param {'all'|'today'|'7'|'30'} d
+ * @returns {number} ms since epoch; 0 = no limit. '7' means today plus the 6 previous days.
+ */
+function dateFloor(d) {
+  if (d === 'all') return 0;
+  const t = new Date(); t.setHours(0, 0, 0, 0);
+  return d === 'today' ? t.getTime() : t.getTime() - (Number(d) - 1) * 864e5;
+}
+/**
+ * Apply every synchronous filter (all but the rating, which needs the server).
+ * @param {object[]} all  history records
+ * @param {typeof GF} f   filter state
+ * @param {boolean} onlyFav  "Solo favoritas" checkbox
+ * @returns {object[]} records that pass, in the same order
+ */
+function applyGalleryFilters(all, f, onlyFav) {
+  const words = f.q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const from = dateFloor(f.date);
+  const kinds = new Set(f.kinds);
+  return all.filter((r) => {
+    if (onlyFav && !r.fav) return false;
+    if (f.origin !== 'all' && (f.origin === 'api') !== (r.kind === 'api')) return false;
+    if (from && r.created < from) return false;
+    if (f.model && modelOf(r) !== f.model) return false;
+    if (f.lora && !lorasOf(r).has(f.lora)) return false;
+    if (kinds.size && !kinds.has(kindOf(r))) return false;
+    if (words.length) {
+      const text = `${r.params?.prompt || ''}\n${r.infotext || ''}`.toLowerCase();
+      if (!words.every((w) => text.includes(w))) return false;
+    }
+    return true;
+  });
+}
+/**
+ * Refill a facet <select> with "name (count)" options, most used first.
+ * A selected value that no longer exists stays listed with (0) so the filter remains visible.
+ * @param {HTMLSelectElement} sel
+ * @param {Map<string, number>} counts
+ * @param {string} anyLabel  label of the "no filter" option
+ * @param {string} current   selected value
+ */
+function fillFacet(sel, counts, anyLabel, current) {
+  const items = [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  if (current && !counts.has(current)) items.unshift([current, 0]);
+  sel.replaceChildren(new Option(anyLabel, ''), ...items.map(([k, n]) => new Option(`${k} (${n})`, k)));
+  sel.value = current;
+  sel.classList.toggle('active', !!current);
+}
+/**
+ * Fill the Modelo / LoRA selects and the kind chip counts from the whole history.
+ * @param {object[]} all  every history record
+ */
+function buildFacets(all) {
+  const models = new Map(), loras = new Map(), kinds = new Map();
+  const inc = (m, k) => m.set(k, (m.get(k) || 0) + 1);
+  all.forEach((r) => { inc(models, modelOf(r)); lorasOf(r).forEach((l) => inc(loras, l)); inc(kinds, kindOf(r)); });
+  fillFacet($('#gf-model'), models, 'Todos los modelos', GF.model);
+  fillFacet($('#gf-lora'), loras, 'Todas las LoRAs', GF.lora);
+  $$('#gf-kinds .chip').forEach((b) => {
+    const n = kinds.get(b.dataset.kind) || 0;
+    b.innerHTML = `${esc(KIND_LABEL[b.dataset.kind])} <small>${n}</small>`;
+    b.hidden = !n && !GF.kinds.includes(b.dataset.kind); // hide kinds never used
+  });
+}
+/** True when any filter differs from its default (enables "Limpiar"). */
+const filtersActive = () => !!(GF.q.trim() || GF.model || GF.lora || GF.kinds.length || GF.origin !== 'all' || GF.date !== 'all');
+/** Reflect GF in the chip groups (after load or "Limpiar"). */
+function syncFilterUI() {
+  $('#gf-q').value = GF.q;
+  $$('#gf-origin .chip').forEach((c) => c.classList.toggle('active', c.dataset.v === GF.origin));
+  $$('#gf-date .chip').forEach((c) => c.classList.toggle('active', c.dataset.v === GF.date));
+  $$('#gf-kinds .chip').forEach((c) => c.classList.toggle('active', GF.kinds.includes(c.dataset.kind)));
+  $('#gf-clear').hidden = !filtersActive();
+}
+
+/* ----------------------------------------------------------------------- gallery rendering
+ * Cards are grouped by local day under sticky headers and painted in chunks of GALLERY_CHUNK:
+ * a sentinel after the last card loads the next chunk when it gets near the viewport. Each chunk
+ * gets its own masonry block (CSS columns re-balance when cards are appended, which would make
+ * the cards already on screen jump).
+ */
+const GALLERY_CHUNK = 150;
+/** Current view: filtered list, how many are painted, open day group, per-day counts, id -> index. */
+const GV = { list: [], shown: 0, group: null, groupKey: '', counts: new Map(), index: new Map() };
+const moreObserver = new IntersectionObserver((es) => {
+  if (es.some((e) => e.isIntersecting)) renderMore();
+}, { rootMargin: '1200px 0px' });
+/** Local-day key of a timestamp (groups records by calendar day). */
+const dayKey = (t) => { const d = new Date(t); return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`; };
+/**
+ * Header text of a day group.
+ * @param {number} t  any timestamp of that day
+ * @returns {string} "Hoy", "Ayer" or e.g. "25 nov 2026"
+ */
+function dayLabel(t) {
+  const d = new Date(t); d.setHours(0, 0, 0, 0);
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const diff = Math.round((today - d) / 864e5);
+  if (diff === 0) return 'Hoy';
+  if (diff === 1) return 'Ayer';
+  return d.toLocaleDateString('es', { day: 'numeric', month: 'short', year: 'numeric' });
+}
+/**
+ * Create a day group: sticky header (with "select day" checkbox and count) + masonry blocks.
+ * @param {number} t  timestamp of the group's first record
+ * @param {string} k  dayKey(t)
+ * @returns {{section: HTMLElement, cb: HTMLInputElement, grid: HTMLElement|null}}
+ */
+function daySection(t, k) {
+  const section = el('section', 'day-group'); section.dataset.day = k;
+  const head = el('div', 'day-head');
+  const cb = el('input', 'day-check'); cb.type = 'checkbox'; cb.title = 'Seleccionar todo este día';
+  cb.onchange = () => selectDay(k, cb.checked);
+  head.append(cb, el('h3', '', `${esc(dayLabel(t))} <small>${GV.counts.get(k) || 0}</small>`));
+  section.append(head);
+  return { section, cb, grid: null };
+}
+/** Paint the next GALLERY_CHUNK records of GV.list, continuing the open day group. */
+function renderMore() {
+  const g = $('#gallery');
+  const sentinel = $('.gallery-more', g);
+  if (sentinel) { moreObserver.unobserve(sentinel); sentinel.remove(); }
+  const end = Math.min(GV.list.length, GV.shown + GALLERY_CHUNK);
+  if (GV.group) GV.group.grid = null; // new masonry block for this chunk
+  for (let i = GV.shown; i < end; i++) {
+    const r = GV.list[i];
+    const k = dayKey(r.created);
+    if (k !== GV.groupKey) { GV.groupKey = k; GV.group = daySection(r.created, k); g.append(GV.group.section); }
+    if (!GV.group.grid) { GV.group.grid = el('div', 'masonry'); GV.group.section.append(GV.group.grid); }
+    const t = thumb(r, GV.list); markSensitive(t, r);
+    if (GSEL.ids.has(r.id)) t.classList.add('selected');
+    GV.group.grid.append(t);
+  }
+  GV.shown = end;
+  if (end < GV.list.length) { const s = el('div', 'gallery-more'); g.append(s); moreObserver.observe(s); }
+  syncDayChecks();
+}
 let galleryRender = 0; // only the newest render may paint (the filter is asynchronous)
 /**
- * Paint "Mis creaciones". Every card is created at once (cheap: CSS columns need them all to keep
- * a stable order), but each image loads only near the viewport, as a small thumbnail (setThumb).
+ * Paint "Mis creaciones" from scratch with the current filters: facets, counter, the first chunk.
+ * Each image loads only near the viewport, as a small thumbnail (setThumb).
  */
 async function renderGallery() {
   const render = ++galleryRender;
   const all = (await DB.all()).sort((a, b) => b.created - a.created);
-  const onlyFav = $('#only-favs').checked;
   const rating = $('#gallery-rating .active')?.dataset.rating || 'sfw';
-  const list = await filterByRating(onlyFav ? all.filter((r) => r.fav) : all, rating);
+  const list = await filterByRating(applyGalleryFilters(all, GF, $('#only-favs').checked), rating);
   if (render !== galleryRender) return;
-  const g = $('#gallery');
-  const frag = document.createDocumentFragment();
-  list.forEach((r) => { const t = thumb(r, list); markSensitive(t, r); frag.append(t); });
-  g.replaceChildren(frag);
+  buildFacets(all);
+  syncFilterUI();
+  GV.list = list; GV.shown = 0; GV.group = null; GV.groupKey = '';
+  GV.counts = new Map(); GV.index = new Map();
+  list.forEach((r, i) => { const k = dayKey(r.created); GV.counts.set(k, (GV.counts.get(k) || 0) + 1); GV.index.set(r.id, i); });
+  // Never act on images hidden by a filter: drop them from the selection.
+  for (const id of GSEL.ids) if (!GV.index.has(id)) GSEL.ids.delete(id);
+  GSEL.last = -1;
+  $('#gallery').replaceChildren();
+  renderMore();
   $('#gallery-empty').hidden = list.length > 0;
+  $('#gallery-empty p').textContent = all.length ? 'Ninguna imagen coincide con los filtros.' : 'Aún no hay imágenes.';
+  $('#gf-count').textContent = list.length === all.length ? `${all.length} imágenes` : `Mostrando ${list.length} de ${all.length}`;
+  updateSelBar();
+}
+
+/* ----------------------------------------------------------------------- gallery selection
+ * "Seleccionar" mode: clicking a card toggles it instead of opening the lightbox, Shift+click
+ * selects a range (in the filtered order), each day header has a "select day" checkbox. Bulk
+ * actions work on the selected ids, always a subset of the current filtered list.
+ */
+const GSEL = { on: false, ids: new Set(), last: -1 };
+/**
+ * Enter/leave selection mode. Leaving clears the selection.
+ * @param {boolean} on
+ */
+function setSelecting(on) {
+  GSEL.on = on;
+  if (!on) { GSEL.ids.clear(); GSEL.last = -1; $$('#gallery .thumb-card.selected').forEach((c) => c.classList.remove('selected')); syncDayChecks(); }
+  $('#gallery').classList.toggle('selecting', on);
+  $('#gsel-toggle').classList.toggle('active', on);
+  updateSelBar();
+}
+/**
+ * Select or unselect one record (state + painted card).
+ * @param {string} id
+ * @param {boolean} on
+ */
+function setSel(id, on) {
+  if (on) GSEL.ids.add(id); else GSEL.ids.delete(id);
+  $$(`#gallery [data-id="${id}"]`).forEach((c) => c.classList.toggle('selected', on));
+}
+/**
+ * Select/unselect every record of a day (also the ones not painted yet). Enters selection mode.
+ * @param {string} k  dayKey
+ * @param {boolean} on
+ */
+function selectDay(k, on) {
+  if (!GSEL.on) setSelecting(true);
+  GV.list.forEach((r) => { if (dayKey(r.created) === k) setSel(r.id, on); });
+  updateSelBar();
+}
+/** Tick each day checkbox whose records are all selected. */
+function syncDayChecks() {
+  const sel = new Map();
+  GV.list.forEach((r) => { if (GSEL.ids.has(r.id)) { const k = dayKey(r.created); sel.set(k, (sel.get(k) || 0) + 1); } });
+  $$('#gallery .day-group').forEach((s) => { const cb = $('.day-check', s); if (cb) cb.checked = (sel.get(s.dataset.day) || 0) === GV.counts.get(s.dataset.day); });
+}
+/** Show/update the floating bulk-action bar. */
+function updateSelBar() {
+  const n = GSEL.ids.size;
+  $('#sel-bar').hidden = !GSEL.on;
+  $('#sel-n').textContent = n === 1 ? '1 seleccionada' : `${n} seleccionadas`;
+  $$('#sel-bar [data-needs-sel]').forEach((b) => { b.disabled = !n; });
+  syncDayChecks();
+}
+/**
+ * Click on a card while selecting: toggle it, or with Shift select the range from the last one.
+ * Runs in the capture phase on #gallery, so the card's own handlers (lightbox, unblur) never fire.
+ * @param {MouseEvent} e
+ */
+function onGalleryClickSelecting(e) {
+  if (!GSEL.on) return;
+  const card = e.target.closest('.thumb-card');
+  if (!card) return; // day checkboxes and empty space keep working
+  e.stopPropagation(); e.preventDefault();
+  const i = GV.index.get(card.dataset.id);
+  if (i == null) return;
+  if (e.shiftKey && GSEL.last >= 0) {
+    const [a, b] = [Math.min(GSEL.last, i), Math.max(GSEL.last, i)];
+    for (let j = a; j <= b; j++) setSel(GV.list[j].id, true);
+  } else setSel(card.dataset.id, !GSEL.ids.has(card.dataset.id));
+  GSEL.last = i;
+  updateSelBar();
+}
+/**
+ * Free everything kept in memory for a deleted record (object URLs, per-session caches).
+ * @param {string} id
+ */
+function forgetRecord(id) {
+  [id, id + ':thumb', id + ':poster'].forEach((k) => { const u = urlCache.get(k); if (u) { URL.revokeObjectURL(u); urlCache.delete(k); } });
+  ratingCache.delete(id); loraCache.delete(id); revealed.delete(id);
+}
+/**
+ * Mark/unmark the selected records as favorites (one transaction).
+ * @param {boolean} on
+ */
+async function bulkFav(on) {
+  const recs = GV.list.filter((r) => GSEL.ids.has(r.id) && !!r.fav !== on);
+  if (!recs.length) { toast(on ? 'Ya eran favoritas.' : 'Ninguna era favorita.'); return; }
+  recs.forEach((r) => { r.fav = on; });
+  await DB.putMany(recs);
+  recs.forEach((r) => $$(`[data-id="${r.id}"] .fav`).forEach((b) => b.classList.toggle('on', on)));
+  toast(`${recs.length} ${on ? 'marcadas como favoritas' : 'quitadas de favoritas'}.`, 'ok');
+  if (!on && $('#only-favs').checked) renderGallery();
+}
+/** Delete the selected records from the history after confirming (files in outputs/ stay). */
+async function bulkDelete() {
+  const ids = [...GSEL.ids];
+  if (!ids.length) return;
+  if (!confirm(`¿Borrar ${ids.length} ${ids.length === 1 ? 'imagen' : 'imágenes'} del historial?\n\nLos archivos en outputs/ se mantienen. No se puede deshacer.`)) return;
+  await DB.delMany(ids);
+  ids.forEach(forgetRecord);
+  setSelecting(false);
+  toast(`${ids.length} borradas del historial.`, 'ok');
+  renderGallery();
+}
+/** Wire the filter bar and the selection bar (called once from bindGlobal). */
+function bindGallery() {
+  // Kind chips are generated from KIND_FILTERS; counts are filled by buildFacets().
+  $('#gf-kinds').replaceChildren(...KIND_FILTERS.map((k) => { const b = el('button', 'chip', esc(KIND_LABEL[k])); b.type = 'button'; b.dataset.kind = k; return b; }));
+  const changed = () => { saveGF(); renderGallery(); };
+  let qTimer = 0;
+  $('#gf-q').oninput = (e) => { clearTimeout(qTimer); qTimer = setTimeout(() => { GF.q = e.target.value; renderGallery(); }, 200); };
+  $('#gf-model').onchange = (e) => { GF.model = e.target.value; changed(); };
+  $('#gf-lora').onchange = (e) => { GF.lora = e.target.value; changed(); };
+  $$('#gf-origin .chip').forEach((b) => b.onclick = () => { GF.origin = b.dataset.v; changed(); });
+  $$('#gf-date .chip').forEach((b) => b.onclick = () => { GF.date = b.dataset.v; changed(); });
+  $$('#gf-kinds .chip').forEach((b) => b.onclick = () => {
+    const k = b.dataset.kind;
+    GF.kinds = GF.kinds.includes(k) ? GF.kinds.filter((x) => x !== k) : [...GF.kinds, k];
+    changed();
+  });
+  $('#gf-clear').onclick = () => { Object.assign(GF, GF_DEFAULT, { kinds: [] }); changed(); };
+  $('#gallery').addEventListener('click', onGalleryClickSelecting, { capture: true });
+  $('#gsel-toggle').onclick = () => setSelecting(!GSEL.on);
+  $('#sel-all').onclick = () => { GV.list.forEach((r) => setSel(r.id, true)); updateSelBar(); };
+  $('#sel-none').onclick = () => { [...GSEL.ids].forEach((id) => setSel(id, false)); GSEL.last = -1; updateSelBar(); };
+  $('#sel-fav').onclick = () => bulkFav(true);
+  $('#sel-unfav').onclick = () => bulkFav(false);
+  $('#sel-delete').onclick = bulkDelete;
+  $('#sel-cancel').onclick = () => setSelecting(false);
+  syncFilterUI();
 }
 async function handleUpload(file) {
   if (!file) return;
@@ -2449,6 +2815,7 @@ function bindGlobal() {
       if (!$('#lightbox').hidden) closeLightbox();
       else if (!$('#compare').hidden) $('#compare').hidden = true;
       else if (!$('#picker').hidden) { $('#picker').hidden = true; renderLoraChips(); }
+      else if (GSEL.on) setSelecting(false); // leave "Seleccionar" mode in Creaciones
     }
     if (!$('#lightbox').hidden && !e.target.matches('input, textarea')) {
       if (e.key === 'ArrowLeft' && LB.i > 0) { LB.i--; renderLightbox(); }
@@ -2456,6 +2823,7 @@ function bindGlobal() {
     }
   });
   $('#only-favs').onchange = renderGallery;
+  bindGallery();
   // CSS does the (un)blurring: no re-render needed
   $('#blur-sensitive').onchange = () => $('#gallery').classList.toggle('no-blur', !blurOn());
   $$('#gallery-rating .chip').forEach((b) => b.onclick = () => {
