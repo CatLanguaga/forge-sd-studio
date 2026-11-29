@@ -258,7 +258,7 @@ const isVideoLora = (name) => /lightx2v|wan2[._-]?[12]/i.test(String(name || '')
 
 const S = {
   st: { ...DEFAULTS, ...store.get('studio.settings', {}) },
-  models: [], vaes: [], loras: [], loraNames: {}, samplers: [], schedulers: [], upscalers: [],
+  models: [], vaes: [], loras: [], loraNames: {}, loraCats: {}, samplers: [], schedulers: [], upscalers: [],
   hasAD: false, apiOk: false, model: '', ultra: '',
   neo: false, // true when the server is Forge Neo (detected in loadVaes(): no /sdapi/v1/sd-vae route)
   queue: [], running: null, lastRecord: null, coverBust: Date.now(),
@@ -480,10 +480,11 @@ async function loadServer() {
     // for flow models (Flux, Anima…) and on SDXL return a flat gray image, but Neo lists them with no flag.
     // Studio only drives SDXL for now; revisit when flow models are supported (fase 2).
     const samplers = allSamplers.filter((s) => !/ RF$|^Flux Realistic$/i.test(s.name));
-    const [loraNames, compat] = await Promise.all([
+    const [loraNames, compat, loraCats] = await Promise.all([
       api('/studio/api/lora-names').catch(() => ({})), api('/studio/api/compat').catch(() => null),
+      api('/studio/api/lora-categories').catch(() => ({})),
     ]);
-    S.compat = compat;
+    S.compat = compat; S.loraCats = loraCats || {};
     const pv = await api('/studio/api/previews').catch(() => null);
     S.previews = pv ? { checkpoint: new Set(pv.checkpoint), lora: new Set(pv.lora) } : null;
     // Video checkpoints (Wan) and their LoRAs only work in the Video view: keep them out of the image pickers.
@@ -687,8 +688,111 @@ async function renameLora(name) {
     S.loraNames = await api('/studio/api/lora-names', { name, display: ans.value });
     toast(ans.value ? 'LoRA renombrada: ' + ans.value : 'Nombre original restaurado', 'ok');
   } catch (e) { toast('No se pudo renombrar: ' + e.message, 'err'); return; }
-  renderLoraChips(); renderModelsPage();
+  renderLoraChips(); refreshLoraGrids();
+}
+/** Re-render every visible LoRA grid (Models page + the "Agregar LoRAs" picker when open). */
+function refreshLoraGrids() {
+  renderModelsPage();
   if (!$('#picker').hidden && $('#picker-grid').className === 'card-grid' && $('#picker-title').textContent === 'Agregar LoRAs') renderLoraGrid($('#picker-grid'), $('#picker-search').value);
+}
+
+/* ----------------------------------------------------------------------- LoRA categories */
+/**
+ * Built-in categories used to filter / group the LoRA grids. Order = order of the sections in the grid.
+ * Ids match LORA_CATEGORIES in scripts/studio.py. The user can also create their own categories:
+ * those are stored by name in lora_categories.json and listed by loraCatList().
+ */
+const LORA_CATS = [
+  { id: 'artista', label: 'Artista', tip: 'Estilo de un dibujante concreto' },
+  { id: 'estilo', label: 'Estilo', tip: 'Estética general, no ligada a un artista' },
+  { id: 'cuerpo', label: 'Cuerpo', tip: 'Figura / proporciones (con trigger)' },
+  { id: 'slider', label: 'Slider', tip: 'Se controla solo con el peso, sin trigger' },
+  { id: 'concepto', label: 'Concepto / Pose', tip: 'Acto, encuadre o efecto' },
+  { id: 'personaje', label: 'Personaje', tip: 'Personaje concreto' },
+  { id: 'otro', label: 'Sin clasificar', tip: 'Desconocida o sin revisar' },
+];
+const LORA_CAT_LABEL = Object.fromEntries(LORA_CATS.map((c) => [c.id, c.label]));
+/**
+ * Every category in display order: built-ins, then the user's own (alphabetical), "Sin clasificar" last.
+ * A custom category exists while at least one LoRA uses it (no separate list to keep in sync).
+ * @returns {{id: string, label: string, tip: string, custom?: boolean}[]}
+ */
+function loraCatList() {
+  const custom = [...new Set(Object.values(S.loraCats))].filter((c) => c && !LORA_CAT_LABEL[c])
+    .sort((a, b) => a.localeCompare(b, 'es', { sensitivity: 'base' }))
+    .map((c) => ({ id: c, label: c, tip: 'Categoría propia', custom: true }));
+  const base = LORA_CATS.filter((c) => c.id !== 'otro');
+  return [...base, ...custom, ...LORA_CATS.filter((c) => c.id === 'otro')];
+}
+/** Visible label of a category id (built-in label, or the custom name itself). */
+const loraCatLabel = (id) => LORA_CAT_LABEL[id] || id;
+/** CSS class for a category's color: built-ins have their own, custom ones share `cat-custom`. */
+const catClass = (id) => (LORA_CAT_LABEL[id] ? 'cat-' + id : 'cat-custom');
+/** Save `category` ('' = back to automatic) for LoRA `name`, then re-render. Returns false on error. */
+async function saveLoraCategory(name, category) {
+  try {
+    S.loraCats = await api('/studio/api/lora-categories', { name, category });
+    toast(category ? `${shortName(loraLabel(name))} → ${loraCatLabel(category)}` : 'Categoría automática restaurada', 'ok');
+  } catch (err) { toast('No se pudo guardar la categoría: ' + err.message, 'err'); return false; }
+  refreshLoraGrids();
+  return true;
+}
+/**
+ * Category of a LoRA.
+ * Saved choice (lora_categories.json) wins; otherwise a guess from the file / visible name, so new
+ * LoRAs land somewhere useful before the user reviews them.
+ * @param {string} name LoRA name as in <lora:name:w>
+ * @returns {{id: string, suggested: boolean}} suggested = true when it is only the name-based guess
+ */
+function loraCategory(name) {
+  const saved = S.loraCats[name];
+  if (saved) return { id: saved, suggested: false }; // built-in id or the user's own category
+  const n = (name + ' ' + (S.loraNames[name] || '')).toLowerCase();
+  let id = 'otro';
+  if (/slider/.test(n)) id = 'slider';
+  else if (/artist/.test(n)) id = 'artista';
+  else if (/style|styl/.test(n)) id = 'estilo';
+  else if (/body|thicc|plump|pear|curvy|figure/.test(n)) id = 'cuerpo';
+  else if (/pose|pov|position/.test(n)) id = 'concepto';
+  return { id, suggested: true };
+}
+/**
+ * Small popup menu under `anchor` to pick a LoRA's category; saves it server-side and re-renders.
+ * Lists built-in and custom categories, plus "+ Nueva categoría…" to create one (asks for a name).
+ * Choosing the current saved category again clears it (back to the automatic guess).
+ * @param {string} name LoRA name
+ * @param {HTMLElement} anchor element the menu is positioned under
+ */
+function pickLoraCategory(name, anchor) {
+  $('.cat-menu')?.remove();
+  const cur = loraCategory(name);
+  const menu = el('div', 'cat-menu');
+  const outside = (e) => { if (!menu.contains(e.target)) close(); };
+  const close = () => { menu.remove(); document.removeEventListener('pointerdown', outside, true); };
+  loraCatList().forEach((c) => {
+    const saved = c.id === cur.id && !cur.suggested;
+    const b = el('button', 'cat-opt' + (c.id === cur.id ? ' active' : ''), `<i class="dot ${catClass(c.id)}"></i>${esc(c.label)}${saved ? ' ✓' : ''}`);
+    b.type = 'button'; b.title = saved ? 'Clic para volver a la categoría automática' : c.tip;
+    b.onclick = (e) => { e.stopPropagation(); close(); saveLoraCategory(name, saved ? '' : c.id); };
+    menu.append(b);
+  });
+  const add = el('button', 'cat-opt cat-new', '+ Nueva categoría…'); add.type = 'button';
+  add.onclick = async (e) => {
+    e.stopPropagation(); close();
+    const ans = await askName('Nueva categoría (ej. Fondos, Ropa, Iluminación)', '');
+    const v = ans && ans.value.replace(/\s+/g, ' ').trim();
+    if (!v) return;
+    if (v.length > 40) { toast('Nombre demasiado largo (máx. 40)', 'err'); return; }
+    // typing a built-in label ("Cuerpo") reuses that category instead of creating a duplicate
+    const builtin = LORA_CATS.find((c) => c.label.toLowerCase() === v.toLowerCase() || c.id === v.toLowerCase());
+    saveLoraCategory(name, builtin ? builtin.id : v);
+  };
+  menu.append(add);
+  document.body.append(menu);
+  const r = anchor.getBoundingClientRect();
+  menu.style.left = Math.max(8, Math.min(r.left, innerWidth - menu.offsetWidth - 8)) + 'px';
+  menu.style.top = Math.max(8, Math.min(r.bottom + 4, innerHeight - menu.offsetHeight - 8)) + 'px';
+  setTimeout(() => document.addEventListener('pointerdown', outside, true), 0);
 }
 /** Trigger sources reliable enough to auto-insert (file/title guesses are not). */
 const TRIGGER_AUTO_SOURCES = new Set(['usuario', 'personaje', 'metadata']);
@@ -812,6 +916,13 @@ function modelCard(kind, item, opts = {}) {
     ed.onclick = (e) => { e.stopPropagation(); renameLora(item.name); };
     cover.append(ed);
     cover.append(compatBadge(item.name));
+    // category badge: click = change category (a <span> for the same reason as the pencil)
+    const cat = loraCategory(item.name);
+    const cb = el('span', `cat-badge ${catClass(cat.id)}${cat.suggested ? ' suggested' : ''}`, esc(loraCatLabel(cat.id)));
+    cb.setAttribute('role', 'button');
+    cb.title = cat.suggested ? 'Categoría sugerida por el nombre · clic para elegir' : 'Categoría · clic para cambiar';
+    cb.onclick = (e) => { e.stopPropagation(); pickLoraCategory(item.name, cb); };
+    cover.append(cb);
     if (S.loraNames[item.name]) body.append(el('div', 'sub file', esc(shortName(item.name))));
   }
   if (opts.sub) body.append(el('div', 'sub', esc(opts.sub)));
@@ -836,19 +947,52 @@ function renderModelsPage() {
   });
   renderLoraGrid($('#lora-grid-page'), $('#lora-search-page').value);
 }
+/**
+ * Render a LoRA grid (Models page or picker) with a category filter row on top.
+ * - "Todas": cards grouped in one section per category (LORA_CATS order).
+ * - A category chip: only that category, no section titles.
+ * The text filter combines with the category and also matches the category label.
+ * Active LoRAs go first inside each section. The chosen category persists in localStorage.
+ * @param {HTMLElement} grid   #lora-grid-page or #picker-grid
+ * @param {string} [filter]   search text
+ */
 function renderLoraGrid(grid, filter = '') {
   grid.innerHTML = '';
   const f = filter.toLowerCase();
-  const list = S.loras.filter((l) => !f || (l.name + ' ' + (l.alias || '') + ' ' + (S.loraNames[l.name] || '')).toLowerCase().includes(f));
-  if (!list.length) grid.append(el('div', 'muted', S.loras.length ? 'Sin resultados.' : 'No hay LoRAs en models/Lora.'));
-  list.forEach((l) => {
-    const active = S.st.loras.some((x) => x.name === l.name);
+  const isActive = (l) => S.st.loras.some((x) => x.name === l.name);
+  const items = S.loras.map((l) => ({ l, cat: loraCategory(l.name).id }))
+    .filter(({ l, cat }) => !f || (l.name + ' ' + (l.alias || '') + ' ' + (S.loraNames[l.name] || '') + ' ' + loraCatLabel(cat)).toLowerCase().includes(f));
+  const cats = loraCatList();
+  const counts = {}; items.forEach(({ cat }) => { counts[cat] = (counts[cat] || 0) + 1; });
+  let sel = store.get('studio.loraCat', 'all');
+  if (sel !== 'all' && !counts[sel]) sel = 'all'; // category emptied by the search / reclassify: show everything
+  // filter chips (only categories with at least one LoRA)
+  const chips = el('div', 'chips lora-cat-chips');
+  const chip = (id, label, n, tip) => {
+    const b = el('button', 'chip' + (sel === id ? ' active' : ''), `${esc(label)} <span class="n">${n}</span>`);
+    b.type = 'button'; if (tip) b.title = tip;
+    b.onclick = () => { store.set('studio.loraCat', id); renderLoraGrid(grid, filter); };
+    chips.append(b);
+  };
+  chip('all', 'Todas', items.length);
+  cats.forEach((c) => { if (counts[c.id]) chip(c.id, c.label, counts[c.id], c.tip); });
+  if (S.loras.length) grid.append(chips);
+  if (!items.length) { grid.append(el('div', 'muted', S.loras.length ? 'Sin resultados.' : 'No hay LoRAs en models/Lora.')); return; }
+  const card = (l) => {
+    const active = isActive(l);
     const trig = loraTriggers(l);
-    grid.append(modelCard('lora', l, {
+    return modelCard('lora', l, {
       active, sub: trig.length ? trig.slice(0, 3).join(', ') : '',
       onInfo: (n) => hxLoraInfo(n),
       onClick: () => { toggleLora(l.name, !active); renderLoraGrid(grid, filter); if (grid.id !== 'lora-grid-page') renderModelsPage(); },
-    }));
+    });
+  };
+  cats.forEach((c) => {
+    if (sel !== 'all' && sel !== c.id) return;
+    const group = items.filter((x) => x.cat === c.id).map((x) => x.l).sort((a, b) => isActive(b) - isActive(a));
+    if (!group.length) return;
+    if (sel === 'all') grid.append(el('div', 'lora-section-title', `${esc(c.label)} <span class="n">${group.length}</span>`));
+    group.forEach((l) => grid.append(card(l)));
   });
 }
 

@@ -23,6 +23,8 @@ Registers on app start:
   GET  /studio/api/lora-tags            -> {"loras": {name: {trigger, trigger_source, tags, ...}}}
   GET  /studio/api/lora-info?name=      -> ficha de una LoRA (trigger, tags clasificados, base)
   POST /studio/api/lora-trigger         -> guarda/borra el trigger elegido por el usuario en lora_triggers.json
+  GET  /studio/api/lora-categories      -> {lora name: categoria} (artista, estilo, cuerpo, slider, ...)
+  POST /studio/api/lora-categories      -> fija/borra la categoria de una LoRA (solo UI; el archivo no cambia)
 
 Works on reForge and on Forge Neo (detected at runtime; see _neo_main_entry and studio.js loadVaes).
 
@@ -65,10 +67,16 @@ CHARACTERS_CANDIDATES = [
 PREVIEW_EXTS = [".preview.png", ".preview.jpg", ".preview.jpeg", ".preview.webp", ".png", ".jpg", ".jpeg", ".webp"]
 
 LORA_TRIGGERS_FILE = os.path.join(EXT_DIR, "lora_triggers.json")  # triggers curados / elegidos por el usuario
+LORA_CATEGORIES_FILE = os.path.join(EXT_DIR, "lora_categories.json")  # {lora name: categoria}; solo para agrupar en la UI
+# Categorias predefinidas (mismas ids que LORA_CATS en static/studio.js). El usuario puede ademas crear
+# las suyas desde la UI: cualquier texto no vacio de hasta LORA_CATEGORY_MAX caracteres es valido.
+LORA_CATEGORIES = ("artista", "estilo", "cuerpo", "slider", "concepto", "personaje", "otro")
+LORA_CATEGORY_MAX = 40
 
 _presets_lock = threading.Lock()
 _lora_names_lock = threading.Lock()
 _lora_triggers_lock = threading.Lock()
+_lora_categories_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------- model paths
@@ -213,6 +221,38 @@ def _save_lora_names(names: dict):
 class LoraNameBody(BaseModel):
     name: str          # LoRA name as used in <lora:name:w> (key; never changes)
     display: str = ""  # new visible name; empty -> back to the original
+
+
+# ---------------------------------------------------------------- LoRA categories
+
+def _load_lora_categories() -> dict:
+    """Lee {lora name: categoria} de lora_categories.json. Falta o corrupto -> {}."""
+    try:
+        with open(LORA_CATEGORIES_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_lora_categories(cats: dict):
+    """Escritura atomica (tmp + replace); mismo patron que _save_lora_names. Claves ordenadas para diffs limpios."""
+    tmp = LORA_CATEGORIES_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(dict(sorted(cats.items(), key=lambda kv: kv[0].lower())), f, ensure_ascii=False, indent=2)
+    os.replace(tmp, LORA_CATEGORIES_FILE)
+
+
+class LoraCategoryBody(BaseModel):
+    """Body de POST /studio/api/lora-categories.
+
+    - name:     nombre de la LoRA tal como va en <lora:name:w>.
+    - category: id predefinido (LORA_CATEGORIES) o nombre de una categoria propia del usuario
+                (hasta LORA_CATEGORY_MAX caracteres). "" borra la eleccion y la UI vuelve a la
+                sugerencia por nombre.
+    """
+    name: str
+    category: str = ""
 
 
 class LoraTriggerBody(BaseModel):
@@ -933,6 +973,35 @@ def on_app_started(_demo, app: FastAPI):
                 names.pop(body.name, None)
             _save_lora_names(names)
             return names
+
+    @app.get("/studio/api/lora-categories")
+    async def get_lora_categories():
+        with _lora_categories_lock:
+            return _load_lora_categories()
+
+    @app.post("/studio/api/lora-categories")
+    async def set_lora_category(body: LoraCategoryBody):
+        """
+        Asigna una categoria a una LoRA para filtrar/agrupar la grilla de Studio.
+        Solo cambia lora_categories.json; el archivo y los <lora:name:w> no se tocan.
+        Acepta ids predefinidos (se normalizan a minusculas) o categorias propias (se guardan tal
+        cual las escribio el usuario, espacios colapsados). Devuelve el mapa completo actualizado.
+        400 si el nombre es demasiado largo, 404 si la LoRA no existe.
+        """
+        _resolve_model("lora", body.name)  # 404 si no existe, para no acumular claves basura
+        cat = " ".join(body.category.split())
+        if cat.lower() in LORA_CATEGORIES:
+            cat = cat.lower()
+        if len(cat) > LORA_CATEGORY_MAX:
+            raise HTTPException(400, f"nombre de categoria demasiado largo (max {LORA_CATEGORY_MAX})")
+        with _lora_categories_lock:
+            cats = _load_lora_categories()
+            if cat:
+                cats[body.name] = cat
+            else:
+                cats.pop(body.name, None)
+            _save_lora_categories(cats)
+            return cats
 
     @app.post("/studio/api/switch-checkpoint")
     async def switch_checkpoint(body: SwitchBody, request: Request):
