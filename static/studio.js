@@ -258,7 +258,7 @@ const isVideoLora = (name) => /lightx2v|wan2[._-]?[12]/i.test(String(name || '')
 
 const S = {
   st: { ...DEFAULTS, ...store.get('studio.settings', {}) },
-  models: [], vaes: [], loras: [], loraNames: {}, loraCats: {}, samplers: [], schedulers: [], upscalers: [],
+  models: [], vaes: [], loras: [], loraNames: {}, loraCats: {}, loraFavs: new Set(), samplers: [], schedulers: [], upscalers: [],
   hasAD: false, apiOk: false, model: '', ultra: '',
   neo: false, // true when the server is Forge Neo (detected in loadVaes(): no /sdapi/v1/sd-vae route)
   queue: [], running: null, lastRecord: null, coverBust: Date.now(),
@@ -480,11 +480,12 @@ async function loadServer() {
     // for flow models (Flux, Anima…) and on SDXL return a flat gray image, but Neo lists them with no flag.
     // Studio only drives SDXL for now; revisit when flow models are supported (fase 2).
     const samplers = allSamplers.filter((s) => !/ RF$|^Flux Realistic$/i.test(s.name));
-    const [loraNames, compat, loraCats] = await Promise.all([
+    const [loraNames, compat, loraCats, loraFavs] = await Promise.all([
       api('/studio/api/lora-names').catch(() => ({})), api('/studio/api/compat').catch(() => null),
       api('/studio/api/lora-categories').catch(() => ({})),
+      api('/studio/api/lora-favorites').catch(() => []),
     ]);
-    S.compat = compat; S.loraCats = loraCats || {};
+    S.compat = compat; S.loraCats = loraCats || {}; S.loraFavs = new Set(Array.isArray(loraFavs) ? loraFavs : []);
     const pv = await api('/studio/api/previews').catch(() => null);
     S.previews = pv ? { checkpoint: new Set(pv.checkpoint), lora: new Set(pv.lora) } : null;
     // Video checkpoints (Wan) and their LoRAs only work in the Video view: keep them out of the image pickers.
@@ -492,6 +493,14 @@ async function loadServer() {
     const imgLoras = loras.filter((l) => !isVideoLora(l.name));
     Object.assign(S, { models: imgModels, allModels: models, vaes, loras: imgLoras, allLoras: loras, loraNames, samplers, schedulers, upscalers, apiOk: true });
     S.hasAD = [...(scripts.txt2img || [])].some((n) => /adetailer/i.test(n));
+    // Extra ADetailer detectors (e.g. an NSFW YOLO dropped in models/adetailer) become zone options
+    // `model:<file>`; the built-in ones (LORA_ZONES), the -s variants and mediapipe are left out.
+    S.adExtraModels = [];
+    if (S.hasAD) {
+      const ad = await api('/adetailer/v1/ad_model').catch(() => null);
+      const known = new Set(Object.values(LORA_ZONES).map((z) => z.model));
+      S.adExtraModels = ((ad && ad.ad_model) || []).filter((m) => !known.has(m) && !/^mediapipe|^(face|hand|person)_yolov8s|^yolov8x-world/i.test(m));
+    }
     await loadControlNet(scripts);
     // After a video job the server stays on the Wan checkpoint. The image side keeps working with the
     // last image model the user picked (re-loaded by ensureImageModel() before the next image job).
@@ -515,6 +524,8 @@ async function loadServer() {
     if (schedulers.length && !schedulers.some((s) => (s.label || s.name) === S.st.scheduler)) S.st.scheduler = schedulers[0].label || schedulers[0].name;
     if (!S.hasAD) S.st.adetailer = false;
     S.st.loras = S.st.loras.filter((l) => loras.some((x) => x.name === l.name));
+    // A saved zone whose extra detector is gone falls back to the whole image.
+    S.st.loras.forEach((l) => { if (loraZone(l).startsWith('model:') && !S.adExtraModels.includes(l.zone.slice(6))) l.zone = 'all'; });
     $('#lb-fix').hidden = !S.hasAD;
     syncUI(); renderModelCard(); renderModelsPage(); setStatus();
     if (S.neo) loadVideoModels(); else renderVidMissing();
@@ -794,6 +805,22 @@ function pickLoraCategory(name, anchor) {
   menu.style.top = Math.max(8, Math.min(r.bottom + 4, innerHeight - menu.offsetHeight - 8)) + 'px';
   setTimeout(() => document.addEventListener('pointerdown', outside, true), 0);
 }
+/* ----------------------------------------------------------------------- LoRA favorites */
+/** True when LoRA `name` is marked as favorite (lora_favorites.json, loaded into S.loraFavs). */
+const isLoraFav = (name) => S.loraFavs.has(name);
+/**
+ * Toggle the favorite mark of a LoRA server-side, then re-render every LoRA grid.
+ * The server answers with the full updated list, which replaces S.loraFavs.
+ * @param {string} name LoRA name as in <lora:name:w>
+ */
+async function toggleLoraFav(name) {
+  const favorite = !isLoraFav(name);
+  try {
+    S.loraFavs = new Set(await api('/studio/api/lora-favorites', { name, favorite }));
+    toast(`${shortName(loraLabel(name))} ${favorite ? '★ en favoritas' : 'quitada de favoritas'}`, 'ok');
+  } catch (err) { toast('No se pudo guardar la favorita: ' + err.message, 'err'); return; }
+  refreshLoraGrids();
+}
 /** Trigger sources reliable enough to auto-insert (file/title guesses are not). */
 const TRIGGER_AUTO_SOURCES = new Set(['usuario', 'personaje', 'metadata']);
 /**
@@ -826,7 +853,7 @@ function renderLoraChips() {
     const info = S.loras.find((x) => x.name === l.name);
     const chip = el('div', 'lora-chip');
     chip.append(coverEl('thumb', 'lora', l.name));
-    const mid = el('div', '', `<div class="name-row"><div class="name" title="${esc(l.name)} · clic para renombrar">${esc(shortName(loraLabel(l.name)))}</div></div><div class="w"><input type="range" min="-1" max="8" step="0.05" value="${l.weight}"><input class="w-num" type="number" min="-1" max="8" step="0.01" value="${l.weight}" title="Fuerza exacta (-1 a 8)" aria-label="Fuerza de la LoRA"></div>`);
+    const mid = el('div', '', `<div class="name-row"><div class="name" title="${esc(l.name)} · clic para renombrar">${esc(shortName(loraLabel(l.name)))}</div></div><div class="w"><input type="range" min="-8" max="8" step="0.05" value="${l.weight}"><input class="w-num" type="number" min="-8" max="8" step="0.01" value="${l.weight}" title="Fuerza exacta (-8 a 8)" aria-label="Fuerza de la LoRA"></div>`);
     $('.name', mid).onclick = () => renameLora(l.name);
     $('.name-row', mid).prepend(compatBadge(l.name));
     const range = $('input[type=range]', mid), num = $('.w-num', mid);
@@ -834,7 +861,7 @@ function renderLoraChips() {
     // The typed value is the source of truth: the slider snaps to 0.05, so never read the weight back from it here.
     const commitWeight = () => {
       const v = parseFloat(num.value);
-      if (Number.isFinite(v)) l.weight = Math.round(Math.min(8, Math.max(-1, v)) * 100) / 100;
+      if (Number.isFinite(v)) l.weight = Math.round(Math.min(8, Math.max(-8, v)) * 100) / 100;
       num.value = l.weight; range.value = l.weight; paintRange(range); persist();
     };
     num.onchange = commitWeight;
@@ -844,13 +871,21 @@ function renderLoraChips() {
     const rm = el('button', 'icon-btn', icon('x')); rm.type = 'button'; rm.title = 'Quitar'; rm.style.cssText = 'width:30px;height:30px';
     rm.onclick = () => toggleLora(l.name, false);
     chip.append(rm);
+    chip.append(zoneRow(l));
+    const zoneOnly = S.hasAD && loraZone(l) !== 'all' && l.zoneMode !== 'both';
+    if (zoneOnly) $('.name-row', mid).append(el('span', 'zone-badge', '◎ ' + esc(zoneLabel(loraZone(l), l.zoneClass))));
     // Trigger first (★, filled = already in the prompt, click toggles), then other keywords.
     // file/title guesses are not shown as ★: they stay as plain keywords and the chip invites to define one
     const lt = loraTrigger(l.name);
     const trigger = TRIGGER_AUTO_SOURCES.has(lt.source) ? lt.trigger : '';
     const words = (info ? loraTriggers(info) : []).filter((w) => !trigger || w.toLowerCase() !== trigger.toLowerCase()).slice(0, 5);
     const t = el('div', 'triggers');
-    if (trigger) {
+    if (trigger && zoneOnly && l.autoTrig) {
+      // The trigger travels with the LoRA into its ADetailer zone prompt (zoneGroups), not the main prompt.
+      const b = el('button', 'trig on', '★ ' + esc(trigger) + ' · en zona'); b.type = 'button'; b.disabled = true;
+      b.title = 'Trigger aplicado solo en la zona de ADetailer';
+      t.append(b);
+    } else if (trigger) {
       const on = promptHas(trigger);
       const b = el('button', 'trig' + (on ? ' on' : ''), '★ ' + esc(trigger)); b.type = 'button';
       b.title = on ? 'Trigger en el prompt · clic para quitarlo' : 'Trigger de la LoRA · clic para agregarlo';
@@ -866,6 +901,56 @@ function renderLoraChips() {
     chip.append(t);
     box.append(chip);
   });
+}
+/**
+ * Zone controls of a LoRA chip: zone select, "solo zona / + global" toggle and, for 'free',
+ * the YOLO-World class input. Disabled (with hint) when ADetailer is not installed.
+ * @param {object} l  item of S.st.loras (mutated through setLoraZone)
+ * @returns {HTMLElement} the .zone-row element
+ */
+function zoneRow(l) {
+  const row = el('div', 'zone-row');
+  const sel = el('select', 'zone-sel'); sel.title = S.hasAD ? 'Zona donde se aplica la LoRA (ADetailer)' : 'ADetailer no instalado';
+  sel.disabled = !S.hasAD;
+  const opts = [['all', 'Toda la imagen'], ...Object.entries(LORA_ZONES).map(([k, z]) => [k, z.label + (k === 'free' ? '…' : '')]), ...(S.adExtraModels || []).map((m) => ['model:' + m, 'Detector: ' + zoneLabel('model:' + m)])];
+  opts.forEach(([v, label]) => { const o = el('option', '', esc(label)); o.value = v; sel.append(o); });
+  sel.value = S.hasAD ? loraZone(l) : 'all';
+  sel.onchange = () => setLoraZone(l, sel.value, l.zoneMode || 'only');
+  row.append(el('span', 'zone-lbl', 'Zona'), sel);
+  if (S.hasAD && loraZone(l) !== 'all') {
+    const both = l.zoneMode === 'both';
+    const tg = el('button', 'zone-mode' + (both ? ' on' : ''), both ? '+ global' : 'solo zona'); tg.type = 'button';
+    tg.title = both ? 'Se aplica en toda la imagen y se refuerza en la zona · clic: solo zona' : 'Se aplica solo en la zona · clic: también en toda la imagen';
+    tg.onclick = () => setLoraZone(l, loraZone(l), both ? 'only' : 'both');
+    row.append(tg);
+    if (loraZone(l) === 'free') {
+      const inp = el('input', 'zone-class'); inp.type = 'text'; inp.value = l.zoneClass || '';
+      inp.placeholder = 'qué detectar: eyes, hair…'; inp.title = 'Clases para YOLO-World (inglés, separadas por coma). Detección poco fiable en anime.';
+      inp.onchange = () => { l.zoneClass = inp.value.trim(); persist(); renderLoraChips(); };
+      row.append(inp);
+      if (!l.zoneClass) row.append(el('small', 'zone-warn', 'sin clase = no se aplica'));
+    }
+  }
+  return row;
+}
+/**
+ * Change the zone / mode of a LoRA and move its trigger accordingly:
+ * zone "only" -> the trigger leaves the main prompt and goes into the zone prompt (kept in autoTrig);
+ * whole image or "+ global" -> the trigger is put back at the start of the main prompt.
+ * @param {object} l  item of S.st.loras
+ * @param {string} zone  'all' | key of LORA_ZONES | 'model:<file>'
+ * @param {'only'|'both'} mode
+ */
+function setLoraZone(l, zone, mode) {
+  const { trigger, source } = loraTrigger(l.name);
+  const trig = l.autoTrig || (TRIGGER_AUTO_SOURCES.has(source) ? trigger : '');
+  const wasOnly = loraZone(l) !== 'all' && l.zoneMode !== 'both';
+  if (zone === 'all') { delete l.zone; delete l.zoneMode; } else { l.zone = zone; l.zoneMode = mode; }
+  const isOnly = zone !== 'all' && mode !== 'both';
+  if (trig && isOnly && promptHas(trig)) { removeFromPrompt(trig); l.autoTrig = trig; }
+  if (trig && isOnly && !l.autoTrig) l.autoTrig = trig;
+  if (trig && wasOnly && !isOnly && !promptHas(trig)) prependToPrompt(trig);
+  renderLoraChips(); persist();
 }
 /** Prompt pieces (comma separated, trimmed, empties dropped). */
 const promptParts = () => S.st.prompt.split(',').map((s) => s.trim()).filter(Boolean);
@@ -915,6 +1000,12 @@ function modelCard(kind, item, opts = {}) {
     const ed = el('span', 'edit-btn', icon('pencil')); ed.title = 'Renombrar'; ed.setAttribute('role', 'button');
     ed.onclick = (e) => { e.stopPropagation(); renameLora(item.name); };
     cover.append(ed);
+    // star = favorite toggle (a <span> for the same reason as the pencil); filled stays visible
+    const fav = isLoraFav(item.name);
+    const fb = el('span', 'fav-btn' + (fav ? ' on' : ''), fav ? '★' : '☆'); fb.setAttribute('role', 'button');
+    fb.title = fav ? 'Quitar de favoritas' : 'Marcar como favorita';
+    fb.onclick = (e) => { e.stopPropagation(); toggleLoraFav(item.name); };
+    cover.append(fb);
     cover.append(compatBadge(item.name));
     // category badge: click = change category (a <span> for the same reason as the pencil)
     const cat = loraCategory(item.name);
@@ -950,6 +1041,8 @@ function renderModelsPage() {
 /**
  * Render a LoRA grid (Models page or picker) with a category filter row on top.
  * - "Todas": cards grouped in one section per category (LORA_CATS order).
+ *   Favorites (lora_favorites.json) also get their own "★ Favoritas" section at the top.
+ * - "★ Favoritas": only favorites, still grouped by category.
  * - A category chip: only that category, no section titles.
  * The text filter combines with the category and also matches the category label.
  * Active LoRAs go first inside each section. The chosen category persists in localStorage.
@@ -964,8 +1057,10 @@ function renderLoraGrid(grid, filter = '') {
     .filter(({ l, cat }) => !f || (l.name + ' ' + (l.alias || '') + ' ' + (S.loraNames[l.name] || '') + ' ' + loraCatLabel(cat)).toLowerCase().includes(f));
   const cats = loraCatList();
   const counts = {}; items.forEach(({ cat }) => { counts[cat] = (counts[cat] || 0) + 1; });
+  const favCount = items.filter(({ l }) => isLoraFav(l.name)).length;
   let sel = store.get('studio.loraCat', 'all');
-  if (sel !== 'all' && !counts[sel]) sel = 'all'; // category emptied by the search / reclassify: show everything
+  // category (or favorites) emptied by the search / reclassify / unstar: show everything
+  if (sel === 'fav' ? !favCount : (sel !== 'all' && !counts[sel])) sel = 'all';
   // filter chips (only categories with at least one LoRA)
   const chips = el('div', 'chips lora-cat-chips');
   const chip = (id, label, n, tip) => {
@@ -975,6 +1070,7 @@ function renderLoraGrid(grid, filter = '') {
     chips.append(b);
   };
   chip('all', 'Todas', items.length);
+  if (favCount) chip('fav', '★ Favoritas', favCount, 'LoRAs marcadas con la estrella');
   cats.forEach((c) => { if (counts[c.id]) chip(c.id, c.label, counts[c.id], c.tip); });
   if (S.loras.length) grid.append(chips);
   if (!items.length) { grid.append(el('div', 'muted', S.loras.length ? 'Sin resultados.' : 'No hay LoRAs en models/Lora.')); return; }
@@ -987,11 +1083,20 @@ function renderLoraGrid(grid, filter = '') {
       onClick: () => { toggleLora(l.name, !active); renderLoraGrid(grid, filter); if (grid.id !== 'lora-grid-page') renderModelsPage(); },
     });
   };
+  // order inside a section: active first, then favorites, then the rest
+  const rank = (l) => (isActive(l) ? 2 : 0) + (isLoraFav(l.name) ? 1 : 0);
+  const byRank = (a, b) => rank(b) - rank(a);
+  // "Todas": a "★ Favoritas" section on top (those cards also stay in their category below)
+  if (sel === 'all' && favCount) {
+    grid.append(el('div', 'lora-section-title', `★ Favoritas <span class="n">${favCount}</span>`));
+    items.filter(({ l }) => isLoraFav(l.name)).map((x) => x.l).sort(byRank).forEach((l) => grid.append(card(l)));
+  }
   cats.forEach((c) => {
-    if (sel !== 'all' && sel !== c.id) return;
-    const group = items.filter((x) => x.cat === c.id).map((x) => x.l).sort((a, b) => isActive(b) - isActive(a));
+    if (sel !== 'all' && sel !== 'fav' && sel !== c.id) return;
+    const group = items.filter((x) => x.cat === c.id && (sel !== 'fav' || isLoraFav(x.l.name))).map((x) => x.l).sort(byRank);
     if (!group.length) return;
-    if (sel === 'all') grid.append(el('div', 'lora-section-title', `${esc(c.label)} <span class="n">${group.length}</span>`));
+    // section titles in "Todas" and in "Favoritas" (favorites grouped by category)
+    if (sel === 'all' || sel === 'fav') grid.append(el('div', 'lora-section-title', `${esc(c.label)} <span class="n">${group.length}</span>`));
     group.forEach((l) => grid.append(card(l)));
   });
 }
@@ -1043,9 +1148,73 @@ function openPicker(kind, onPick) {
 }
 
 /* ======================================================================= generation queue */
-/** `<lora:name:weight>` tags of the active LoRAs (weight 0 = disabled), space separated. */
+/**
+ * `<lora:name:weight>` tags of the LoRAs that go in the main prompt, space separated.
+ * Weight 0 = disabled. LoRAs assigned to an ADetailer zone in "only" mode are left out:
+ * they are applied by that zone's unit instead (see adArgs / zoneGroups).
+ */
 function loraTags(st) {
-  return (st.loras || []).filter((l) => l.weight !== 0).map((l) => `<lora:${l.name}:${l.weight}>`).join(' ');
+  return (st.loras || []).filter((l) => l.weight !== 0 && isGlobalLora(l)).map((l) => `<lora:${l.name}:${l.weight}>`).join(' ');
+}
+
+/* ----------------------------------------------------------------------- LoRAs por zona (ADetailer) */
+/**
+ * Built-in zones a LoRA can be assigned to, with the ADetailer detector used for each.
+ * `order` sets the run order of the units: the body pass redraws the whole figure, so it goes
+ * first; then free / extra detectors; face and hands last so their fix is not painted over.
+ * Extra detectors (any other .pt in models/adetailer) use the zone value `model:<file>`.
+ */
+const LORA_ZONES = {
+  face: { label: 'Cara', model: 'face_yolov8n.pt', order: 2 },
+  hands: { label: 'Manos', model: 'hand_yolov8n.pt', order: 3 },
+  body: { label: 'Cuerpo', model: 'person_yolov8n-seg.pt', order: 0 },
+  free: { label: 'Libre', model: 'yolov8x-worldv2.pt', order: 1 },
+};
+/** ADetailer units allowed per job (config.json ad_max_models; more args would overwrite other scripts' slots). */
+const AD_MAX_UNITS = 4;
+/** Zone of a LoRA item ('all' when absent). */
+const loraZone = (l) => l.zone || 'all';
+/** True when the LoRA has an ADetailer zone (and ADetailer is available to apply it). */
+const isZoneLora = (l) => loraZone(l) !== 'all' && l.weight !== 0;
+/** True when the LoRA goes in the main prompt: no zone, or zone in "global + zona" mode. */
+const isGlobalLora = (l) => loraZone(l) === 'all' || l.zoneMode === 'both' || !S.hasAD;
+/** True when any active LoRA has a zone; such jobs need ADetailer even with Face fix off. */
+const hasZoneLoras = (st) => S.hasAD && (st.loras || []).some(isZoneLora);
+/** Human label of a zone value ('model:x.pt' -> 'x'). */
+function zoneLabel(zone, cls) {
+  if (zone.startsWith('model:')) return zone.slice(6).replace(/\.(pt|pth)$/i, '');
+  if (zone === 'free') return cls ? cls : 'Libre';
+  return LORA_ZONES[zone]?.label || 'Todo';
+}
+/**
+ * Group the zone LoRAs of a settings snapshot into one entry per ADetailer unit.
+ * LoRAs sharing detector (and, for 'free', the same classes) share a unit.
+ * @param {object} st  settings snapshot
+ * @returns {Map<string, {zone: string, model: string, classes: string, order: number, extra: string}>}
+ *   key -> unit data; `extra` = "trigger, ..., <lora:..>" appended to the unit's prompt
+ */
+function zoneGroups(st) {
+  const groups = new Map();
+  (st.loras || []).filter(isZoneLora).forEach((l) => {
+    const zone = loraZone(l);
+    const def = LORA_ZONES[zone];
+    const model = def ? def.model : zone.slice(6);
+    const classes = zone === 'free' ? String(l.zoneClass || '').trim() : '';
+    if (zone === 'free' && !classes) return; // YOLO-World needs at least one class
+    const key = `${model}|${classes.toLowerCase()}`;
+    if (!groups.has(key)) groups.set(key, { zone, model, classes, order: def ? def.order : 1, trigs: [], tags: [] });
+    const g = groups.get(key);
+    // In "only" mode the trigger lives in the zone prompt (it was taken out of the main prompt).
+    if (l.autoTrig && l.zoneMode !== 'both') g.trigs.push(l.autoTrig);
+    g.tags.push({ tag: `<lora:${l.name}:${l.weight}>`, both: l.zoneMode === 'both' });
+  });
+  groups.forEach((g) => {
+    // "+ global" LoRAs are already inside [PROMPT]: repeating the tag would apply them twice.
+    g.extra = [...g.trigs, g.tags.filter((t) => !t.both).map((t) => t.tag).join(' ')].filter(Boolean).join(', ');
+    // For units with their own prompt (hands) every tag is needed.
+    g.extraAll = [...g.trigs, g.tags.map((t) => t.tag).join(' ')].filter(Boolean).join(', ');
+  });
+  return groups;
 }
 function fullPrompt(st) {
   return [st.prompt.trim(), loraTags(st)].filter(Boolean).join(' ');
@@ -1066,29 +1235,53 @@ function partialScheduler(name) { return name === 'Linear Quadratic' ? 'Karras' 
  * full prompt (character LoRAs included), and the small hand crop is enlarged to the full canvas,
  * so the model draws a miniature of the character inside the hand. It gets its own prompt, a fixed
  * inpaint size and a lower denoise. "[PROMPT]" in the negative expands to the user's negative prompt.
+ *
+ * LoRAs por zona: LoRAs assigned to a zone (see zoneGroups) add their trigger and <lora> tag to
+ * that zone's unit. Face / body / free units then use "[PROMPT], extra" (ADetailer expands
+ * [PROMPT] to the image prompt, global LoRAs included); the hand unit keeps its own prompt + extra.
+ * A zone LoRA creates its unit even with Face fix off. Units run in LORA_ZONES order
+ * (body -> free/extra detectors -> face -> hands).
  * @param {boolean} skipImg2img  skip the img2img pass and run only ADetailer
  * @param {object} [st]  settings snapshot
- * @returns {object} alwayson_scripts entry for ADetailer
+ * @param {boolean} [faceFix]  include the face + hand units even without zone LoRAs (default: st.adetailer)
+ * @returns {object|null} alwayson_scripts entry for ADetailer; null when there is no unit to run
+ * @throws {Error} when the job needs more than AD_MAX_UNITS units
  */
-function adArgs(skipImg2img, st = S.st) {
+function adArgs(skipImg2img, st = S.st, faceFix = st.adetailer) {
   const scheduler = partialScheduler(st.scheduler);
   const denoise = st.adDenoise ?? 0.4;
   const confidence = st.adConfidence ?? 0.3;
   // ADetailer inherits the job's scheduler unless ad_use_sampler is on (it then needs the sampler too).
   const schedulerArgs = scheduler !== st.scheduler ? { ad_use_sampler: true, ad_sampler: st.sampler, ad_scheduler: scheduler } : {};
   const unit = (model) => ({ ad_model: model, ad_denoising_strength: denoise, ad_confidence: confidence, ...schedulerArgs });
-  const handUnit = {
-    ...unit('hand_yolov8n.pt'),
-    ad_prompt: 'detailed hand, five fingers, detailed fingers, correct hand anatomy',
-    ad_negative_prompt: '[PROMPT], 1girl, 1boy, person, face, head, body, miniature, chibi, extra fingers, fused fingers',
-    ad_denoising_strength: Math.min(denoise, 0.3),
-    ad_confidence: Math.max(confidence, 0.4),
-    ad_inpaint_only_masked_padding: 64,
-    ad_use_inpaint_width_height: true,
-    ad_inpaint_width: 768,
-    ad_inpaint_height: 768,
-  };
-  return { ADetailer: { args: [true, !!skipImg2img, unit('face_yolov8n.pt'), handUnit] } };
+  const groups = zoneGroups(st);
+  const take = (model) => { const k = [...groups.keys()].find((x) => x.startsWith(model + '|')); const g = k && groups.get(k); if (k) groups.delete(k); return g; };
+  const faceG = take(LORA_ZONES.face.model), handG = take(LORA_ZONES.hands.model);
+  const units = []; // [order, unit]
+  if (faceFix || faceG) {
+    // Empty ad_prompt = inherit the image prompt (behaviour without zone LoRAs).
+    units.push([LORA_ZONES.face.order, { ...unit(LORA_ZONES.face.model), ...(faceG && faceG.extra ? { ad_prompt: `[PROMPT], ${faceG.extra}` } : {}) }]);
+  }
+  if (faceFix || handG) {
+    const handPrompt = 'detailed hand, five fingers, detailed fingers, correct hand anatomy';
+    units.push([LORA_ZONES.hands.order, {
+      ...unit(LORA_ZONES.hands.model),
+      ad_prompt: handG ? `${handPrompt}, ${handG.extraAll}` : handPrompt,
+      ad_negative_prompt: '[PROMPT], 1girl, 1boy, person, face, head, body, miniature, chibi, extra fingers, fused fingers',
+      ad_denoising_strength: Math.min(denoise, 0.3),
+      ad_confidence: Math.max(confidence, 0.4),
+      ad_inpaint_only_masked_padding: 64,
+      ad_use_inpaint_width_height: true,
+      ad_inpaint_width: 768,
+      ad_inpaint_height: 768,
+    }]);
+  }
+  // Body, free (YOLO-World + classes) and extra detectors.
+  groups.forEach((g) => units.push([g.order, { ...unit(g.model), ad_prompt: g.extra ? `[PROMPT], ${g.extra}` : '[PROMPT]', ...(g.classes ? { ad_model_classes: g.classes } : {}) }]));
+  if (!units.length) return null;
+  if (units.length > AD_MAX_UNITS) throw new Error(`Demasiadas zonas de ADetailer: ${units.length} (máximo ${AD_MAX_UNITS}). Junta LoRAs en la misma zona o apaga Face fix.`);
+  units.sort((a, b) => a[0] - b[0]);
+  return { ADetailer: { args: [true, !!skipImg2img, ...units.map(([, u]) => u)] } };
 }
 /** Fields shared by txt2img and img2img: prompt, sampling, seeds, ADetailer. */
 function commonPayload(st) {
@@ -1099,7 +1292,8 @@ function commonPayload(st) {
     override_settings: { CLIP_stop_at_last_layers: st.clip, sd_vae: vaeOverride(st.vae) }, save_images: true, send_images: true,
   };
   if (st.subseedStrength > 0) Object.assign(p, { subseed: st.subseed >= 0 ? st.subseed : -1, subseed_strength: st.subseedStrength });
-  if (st.adetailer && S.hasAD) p.alwayson_scripts = adArgs(false, st);
+  // Face fix or zone LoRAs -> ADetailer units (adArgs throws if they exceed AD_MAX_UNITS; generate() checks first).
+  if (S.hasAD && (st.adetailer || hasZoneLoras(st))) { const ad = adArgs(false, st); if (ad) p.alwayson_scripts = ad; }
   return p;
 }
 /** Output size for img2img: base image scaled to ~1 MP (SDXL native) or the chosen format. */
@@ -1178,6 +1372,8 @@ function generate() {
   if (!S.st.prompt.trim() && !S.base && !S.pose) { toast('Escribe un prompt primero.', 'err'); $('#prompt').focus(); return; }
   if (S.pose && !S.cnPose) { toast('Falta el modelo OpenPose de ControlNet: ejecuta descargar_pose.bat y reinicia.', 'err'); return; }
   const st = JSON.parse(JSON.stringify(S.st));
+  // Validate the ADetailer units now (too many zones) instead of failing inside the queue.
+  if (S.hasAD && (st.adetailer || hasZoneLoras(st))) { try { adArgs(false, st); } catch (err) { toast(err.message, 'err'); return; } }
   const route = poseRoute(st);
   if (usesImg2img(st)) {
     const [w, h] = baseSize(st); const payload = img2imgPayload(st, route);
@@ -1433,7 +1629,7 @@ async function improve(r, mode) {
         override_settings: { ...base.override_settings, upscaler_for_img2img: S.ultra } }) };
   } else if (mode === 'fix') {
     job = { kind: 'fix', title: 'Arreglar caras y manos', count: 1, ar: r.w / r.h, st, parent: r.id,
-      exec: () => api('/sdapi/v1/img2img', { ...base, width: r.w, height: r.h, steps: 20, denoising_strength: 0.1, seed: r.seed ?? -1, alwayson_scripts: adArgs(true, st) }) };
+      exec: () => api('/sdapi/v1/img2img', { ...base, width: r.w, height: r.h, steps: 20, denoising_strength: 0.1, seed: r.seed ?? -1, alwayson_scripts: adArgs(true, st, true) }) };
   } else if (mode === 'variation') {
     const d = +$('#var-strength').value;
     job = { kind: 'variation', title: `Variación (cambio ${d})`, count: 1, ar: r.w / r.h, st: { ...st, width: r.w, height: r.h }, parent: r.id,
@@ -1783,7 +1979,11 @@ function openCompare(records) {
   CMP.cells = []; CMP.s = 1; CMP.x = 0; CMP.y = 0;
   records.forEach((r) => {
     const c = el('div', 'cmp-cell' + (r.fav ? ' fav' : ''));
-    const img = el('img'); img.src = thumbURL(r); img.alt = ''; c.append(img);
+    // Tooltip that tells apart cells from different generations: model, LoRAs (name:weight) and date.
+    const loras = (r.params?.loras || []).map((l) => `${shortName(loraLabel(l.name))}:${l.weight}`).join(', ');
+    c.title = [shortName(r.model), loras && 'LoRAs: ' + loras, r.created && new Date(r.created).toLocaleString('es')].filter(Boolean).join('\n');
+    // Full-resolution file (not the gallery thumbnail) so the synced zoom stays sharp; videos keep their poster.
+    const img = el('img'); img.src = r.kind === 'video' ? thumbURL(r) : recURL(r); img.alt = ''; c.append(img);
     const bar = el('div', 'cmp-bar', `<span class="badge">Seed ${r.seed >= 0 ? r.seed : '—'}</span>`);
     const mk = (cls, html, title, fn) => { const b = el('button', cls, html); b.type = 'button'; b.title = title; b.onclick = (e) => { e.stopPropagation(); fn(); }; bar.append(b); return b; };
     mk('cmp-fav' + (r.fav ? ' on' : ''), icon('star'), 'Favorita', () => toggleFav(r));
@@ -2126,7 +2326,7 @@ function setSelecting(on) {
  * @param {string} id
  * @param {boolean} on
  */
-function setSel(id, on) {
+function setCardSel(id, on) {
   if (on) GSEL.ids.add(id); else GSEL.ids.delete(id);
   $$(`#gallery [data-id="${id}"]`).forEach((c) => c.classList.toggle('selected', on));
 }
@@ -2137,7 +2337,7 @@ function setSel(id, on) {
  */
 function selectDay(k, on) {
   if (!GSEL.on) setSelecting(true);
-  GV.list.forEach((r) => { if (dayKey(r.created) === k) setSel(r.id, on); });
+  GV.list.forEach((r) => { if (dayKey(r.created) === k) setCardSel(r.id, on); });
   updateSelBar();
 }
 /** Tick each day checkbox whose records are all selected. */
@@ -2146,12 +2346,31 @@ function syncDayChecks() {
   GV.list.forEach((r) => { if (GSEL.ids.has(r.id)) { const k = dayKey(r.created); sel.set(k, (sel.get(k) || 0) + 1); } });
   $$('#gallery .day-group').forEach((s) => { const cb = $('.day-check', s); if (cb) cb.checked = (sel.get(s.dataset.day) || 0) === GV.counts.get(s.dataset.day); });
 }
+/** Max images in one comparison: beyond this the grid cells get too small to judge detail. */
+const COMPARE_MAX = 12;
+/**
+ * Selected gallery records that can be compared (still images only), in gallery order.
+ * @returns {object[]} history records
+ */
+function selectedImages() { return GV.list.filter((r) => GSEL.ids.has(r.id) && r.kind !== 'video'); }
+/**
+ * "Comparar" in the selection bar: open the selected images in the synced-zoom comparator.
+ * Selection mode stays on, so the user can adjust the pick and compare again after closing.
+ */
+function compareSelected() {
+  const recs = selectedImages();
+  if (recs.length < 2) { toast('Elegí al menos 2 imágenes (los videos no se comparan)', 'err'); return; }
+  if (recs.length > COMPARE_MAX) toast(`Se comparan las primeras ${COMPARE_MAX} de ${recs.length}`);
+  openCompare(recs.slice(0, COMPARE_MAX));
+}
 /** Show/update the floating bulk-action bar. */
 function updateSelBar() {
   const n = GSEL.ids.size;
   $('#sel-bar').hidden = !GSEL.on;
   $('#sel-n').textContent = n === 1 ? '1 seleccionada' : `${n} seleccionadas`;
   $$('#sel-bar [data-needs-sel]').forEach((b) => { b.disabled = !n; });
+  // Comparing needs at least 2 still images (videos are skipped by the comparator).
+  $('#sel-compare').disabled = selectedImages().length < 2;
   syncDayChecks();
 }
 /**
@@ -2168,8 +2387,8 @@ function onGalleryClickSelecting(e) {
   if (i == null) return;
   if (e.shiftKey && GSEL.last >= 0) {
     const [a, b] = [Math.min(GSEL.last, i), Math.max(GSEL.last, i)];
-    for (let j = a; j <= b; j++) setSel(GV.list[j].id, true);
-  } else setSel(card.dataset.id, !GSEL.ids.has(card.dataset.id));
+    for (let j = a; j <= b; j++) setCardSel(GV.list[j].id, true);
+  } else setCardSel(card.dataset.id, !GSEL.ids.has(card.dataset.id));
   GSEL.last = i;
   updateSelBar();
 }
@@ -2224,8 +2443,9 @@ function bindGallery() {
   $('#gf-clear').onclick = () => { Object.assign(GF, GF_DEFAULT, { kinds: [] }); changed(); };
   $('#gallery').addEventListener('click', onGalleryClickSelecting, { capture: true });
   $('#gsel-toggle').onclick = () => setSelecting(!GSEL.on);
-  $('#sel-all').onclick = () => { GV.list.forEach((r) => setSel(r.id, true)); updateSelBar(); };
-  $('#sel-none').onclick = () => { [...GSEL.ids].forEach((id) => setSel(id, false)); GSEL.last = -1; updateSelBar(); };
+  $('#sel-all').onclick = () => { GV.list.forEach((r) => setCardSel(r.id, true)); updateSelBar(); };
+  $('#sel-none').onclick = () => { [...GSEL.ids].forEach((id) => setCardSel(id, false)); GSEL.last = -1; updateSelBar(); };
+  $('#sel-compare').onclick = compareSelected;
   $('#sel-fav').onclick = () => bulkFav(true);
   $('#sel-unfav').onclick = () => bulkFav(false);
   $('#sel-delete').onclick = bulkDelete;
@@ -2448,6 +2668,36 @@ function parseInfotext(text) {
   return { prompt: pos.join('\n').trim(), negative: neg.join('\n').trim(), params, raw: text };
 }
 
+/**
+ * Rebuild "LoRAs por zona" from the ADetailer fields of an infotext.
+ * Each unit's "ADetailer prompt{suffix}" is scanned for <lora:> tags; the unit's model (and
+ * classes) gives the zone. A LoRA also present in the main prompt becomes "+ global" (both),
+ * otherwise it is added in "only" mode. With a single LoRA in the unit, the leftover text
+ * (minus [PROMPT] and the fixed hand prompt) is restored as its trigger (autoTrig).
+ * @param {object} P  infotext params
+ * @param {string[]} suffixes  ADetailer unit suffixes ('', ' 2nd', ...)
+ * @param {object[]} loras  cfg.loras from the main prompt (mutated)
+ */
+function infotextZoneLoras(P, suffixes, loras) {
+  suffixes.forEach((s) => {
+    const model = P['ADetailer model' + s], prompt = P['ADetailer prompt' + s];
+    if (!model || !prompt) return;
+    const found = [...String(prompt).matchAll(LORA_RE)];
+    if (!found.length) return;
+    const zone = Object.keys(LORA_ZONES).find((k) => LORA_ZONES[k].model === model) || 'model:' + model;
+    const rest = String(prompt).replace(LORA_RE, '').replace('[PROMPT]', '')
+      .replace('detailed hand, five fingers, detailed fingers, correct hand anatomy', '')
+      .split(',').map((x) => x.trim()).filter(Boolean).join(', ');
+    found.forEach((m) => {
+      let item = loras.find((l) => l.name === m[1]);
+      if (item) item.zoneMode = 'both';
+      else { item = { name: m[1], weight: +m[2], zoneMode: 'only' }; loras.push(item); }
+      item.zone = zone;
+      if (zone === 'free') item.zoneClass = P['ADetailer model classes' + s] || '';
+      if (found.length === 1 && rest && item.zoneMode === 'only') item.autoTrig = rest;
+    });
+  });
+}
 /** Convert parsed infotext into Studio settings (+ checkpoint / vae for applySettings). */
 function infotextToSettings(parsed) {
   const P = parsed.params || {};
@@ -2469,7 +2719,11 @@ function infotextToSettings(parsed) {
   cfg.hires = P['Hires upscale'] !== undefined || P['Hires upscaler'] !== undefined;
   if (cfg.hires) { set('hrScale', n('Hires upscale')); set('hrUpscaler', P['Hires upscaler']); set('hrSteps', n('Hires steps')); set('hrDenoise', n('Denoising strength')); }
   set('subseed', n('Variation seed')); cfg.subseedStrength = n('Variation seed strength') ?? 0;
-  cfg.adetailer = !!(P['ADetailer model'] || P['ADetailer model 2nd']);
+  const adSuffixes = ['', ' 2nd', ' 3rd', ' 4th'];
+  const adModels = adSuffixes.map((s) => P['ADetailer model' + s]).filter(Boolean);
+  // Face fix = face + hand units (zone LoRAs alone can create just one of them).
+  cfg.adetailer = adModels.includes(LORA_ZONES.face.model) && adModels.includes(LORA_ZONES.hands.model);
+  infotextZoneLoras(P, adSuffixes, cfg.loras);
   set('adDenoise', n('ADetailer denoising strength')); set('adConfidence', n('ADetailer confidence'));
   cfg.quality = Object.keys(QUALITY).find((q) => QUALITY[q].steps === cfg.steps && QUALITY[q].hires === cfg.hires && QUALITY[q].adetailer === cfg.adetailer) || 'custom';
   if (P.Model) cfg.checkpoint = P.Model;
@@ -2537,7 +2791,7 @@ const PARAM_ROWS = [
   ['Modelo', 'Model'], ['Hash modelo', 'Model hash'], ['VAE', 'VAE'], ['Clip skip', 'Clip skip'], ['Denoise', 'Denoising strength'],
   ['Hires escala', 'Hires upscale'], ['Hires upscaler', 'Hires upscaler'], ['Hires pasos', 'Hires steps'],
   ['Seed variación', 'Variation seed'], ['Fuerza variación', 'Variation seed strength'],
-  ['ADetailer', 'ADetailer model'], ['ADetailer 2', 'ADetailer model 2nd'], ['ADetailer fuerza', 'ADetailer denoising strength'],
+  ['ADetailer', 'ADetailer model'], ['ADetailer 2', 'ADetailer model 2nd'], ['ADetailer 3', 'ADetailer model 3rd'], ['ADetailer 4', 'ADetailer model 4th'], ['ADetailer fuerza', 'ADetailer denoising strength'],
 ];
 /** Render the important generation parameters (with copy buttons) into a <dl class="params">. */
 function renderParams(dl, parsed, rec) {

@@ -87,6 +87,16 @@ svg { width: 1.15em; height: 1.15em; display: block; }
 .lora-chip .triggers button.trig { border-color: var(--accent); color: var(--text); font-weight: 600; }
 .lora-chip .triggers button.trig.on { background: var(--accent); color: #fff; }
 .lora-chip .triggers button.trig.empty { border-style: dashed; border-color: var(--line); color: var(--faint); font-weight: 400; }
+.lora-chip .triggers button.trig:disabled { cursor: default; opacity: .85; }
+/* LoRAs por zona: zone select + "solo zona / + global" pill + YOLO-World class input */
+.lora-chip .zone-row { grid-column: 2 / 4; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 11px; }
+.lora-chip .zone-lbl { color: var(--faint); }
+.lora-chip .zone-sel { padding: 2px 6px; font-size: 11px; border-radius: 7px; background: var(--panel-3); max-width: 160px; }
+.lora-chip .zone-mode { border: 1px solid var(--line); background: var(--bg-2); border-radius: 999px; padding: 1px 8px; font-size: 11px; color: var(--muted); }
+.lora-chip .zone-mode.on { border-color: var(--accent); color: var(--text); }
+.lora-chip .zone-class { flex: 1; min-width: 110px; padding: 2px 6px; font-size: 11px; border-radius: 7px; background: var(--panel-3); }
+.lora-chip .zone-warn { color: var(--faint); font-style: italic; }
+.lora-chip .zone-badge { flex: none; font-size: 10px; padding: 0 6px; border-radius: 999px; background: var(--accent); color: #fff; white-space: nowrap; }
 
 textarea, input[type=text], input[type=number], input[type=search], select {
   width: 100%; background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--r-sm); padding: 10px 12px; outline: none; transition: border-color .15s, box-shadow .15s;
@@ -442,6 +452,11 @@ select:hover, .field .num:hover { border-color: var(--line-2); }
 .m-card .cover .edit-btn svg { width: 15px; height: 15px; }
 .m-card:hover .cover .edit-btn, .m-card .cover .edit-btn:focus-visible { opacity: 1; }
 @media (hover: none) { .m-card .cover .edit-btn { opacity: 1; } }
+/* favorite star: left of the pencil; hollow only on hover, filled always visible */
+.m-card .cover .fav-btn { position: absolute; right: 40px; top: 8px; width: 28px; height: 28px; display: grid; place-items: center; border-radius: 8px; background: rgba(0,0,0,.55); color: #fff; font-size: 16px; line-height: 1; opacity: 0; transition: opacity .15s; cursor: pointer; }
+.m-card:hover .cover .fav-btn, .m-card .cover .fav-btn:focus-visible { opacity: 1; }
+.m-card .cover .fav-btn.on { opacity: 1; color: #ffc940; }
+@media (hover: none) { .m-card .cover .fav-btn { opacity: 1; } }
 .m-card .sub.file { opacity: .6; font-size: 11px; }
 .lora-chip .name { cursor: pointer; }
 .lora-chip .name:hover { color: var(--accent); }

@@ -25,6 +25,8 @@ Registers on app start:
   POST /studio/api/lora-trigger         -> guarda/borra el trigger elegido por el usuario en lora_triggers.json
   GET  /studio/api/lora-categories      -> {lora name: categoria} (artista, estilo, cuerpo, slider, ...)
   POST /studio/api/lora-categories      -> fija/borra la categoria de una LoRA (solo UI; el archivo no cambia)
+  GET  /studio/api/lora-favorites       -> [lora name, ...] LoRAs marcadas como favoritas
+  POST /studio/api/lora-favorites       -> marca/desmarca una LoRA como favorita (solo UI)
 
 Works on reForge and on Forge Neo (detected at runtime; see _neo_main_entry and studio.js loadVaes).
 
@@ -72,11 +74,13 @@ LORA_CATEGORIES_FILE = os.path.join(EXT_DIR, "lora_categories.json")  # {lora na
 # las suyas desde la UI: cualquier texto no vacio de hasta LORA_CATEGORY_MAX caracteres es valido.
 LORA_CATEGORIES = ("artista", "estilo", "cuerpo", "slider", "concepto", "personaje", "otro")
 LORA_CATEGORY_MAX = 40
+LORA_FAVORITES_FILE = os.path.join(EXT_DIR, "lora_favorites.json")  # [lora name, ...]; solo para la UI
 
 _presets_lock = threading.Lock()
 _lora_names_lock = threading.Lock()
 _lora_triggers_lock = threading.Lock()
 _lora_categories_lock = threading.Lock()
+_lora_favorites_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------- model paths
@@ -241,6 +245,42 @@ def _save_lora_categories(cats: dict):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(dict(sorted(cats.items(), key=lambda kv: kv[0].lower())), f, ensure_ascii=False, indent=2)
     os.replace(tmp, LORA_CATEGORIES_FILE)
+
+
+# ---------------------------------------------------------------- LoRA favorites
+
+def _load_lora_favorites() -> list:
+    """Lee la lista de LoRAs favoritas de lora_favorites.json. Falta o corrupto -> []."""
+    try:
+        with open(LORA_FAVORITES_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return [n for n in data if isinstance(n, str)] if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _save_lora_favorites(favs) -> list:
+    """Escritura atomica (tmp + replace), sin duplicados y ordenada sin distinguir mayusculas.
+
+    @param favs: iterable de nombres de LoRA.
+    @return: la lista tal como quedo guardada.
+    """
+    clean = sorted(set(favs), key=str.lower)
+    tmp = LORA_FAVORITES_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(clean, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, LORA_FAVORITES_FILE)
+    return clean
+
+
+class LoraFavoriteBody(BaseModel):
+    """Body de POST /studio/api/lora-favorites.
+
+    - name:     nombre de la LoRA tal como va en <lora:name:w>.
+    - favorite: True la marca como favorita, False la quita.
+    """
+    name: str
+    favorite: bool = True
 
 
 class LoraCategoryBody(BaseModel):
@@ -1002,6 +1042,28 @@ def on_app_started(_demo, app: FastAPI):
                 cats.pop(body.name, None)
             _save_lora_categories(cats)
             return cats
+
+    @app.get("/studio/api/lora-favorites")
+    async def get_lora_favorites():
+        with _lora_favorites_lock:
+            return _load_lora_favorites()
+
+    @app.post("/studio/api/lora-favorites")
+    async def set_lora_favorite(body: LoraFavoriteBody):
+        """
+        Marca o desmarca una LoRA como favorita (para filtrarla / verla primero en Studio).
+        Solo cambia lora_favorites.json. Devuelve la lista completa actualizada.
+        404 si la LoRA no existe (al marcar); desmarcar una inexistente se permite para limpiar basura.
+        """
+        if body.favorite:
+            _resolve_model("lora", body.name)  # 404 si no existe
+        with _lora_favorites_lock:
+            favs = set(_load_lora_favorites())
+            if body.favorite:
+                favs.add(body.name)
+            else:
+                favs.discard(body.name)
+            return _save_lora_favorites(favs)
 
     @app.post("/studio/api/switch-checkpoint")
     async def switch_checkpoint(body: SwitchBody, request: Request):
