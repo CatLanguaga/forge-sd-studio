@@ -1,0 +1,15 @@
+diff --git a/aaaaaa/helper.py b/aaaaaa/helper.py
+index a296cd1..5dc492a 100644
+--- a/aaaaaa/helper.py
++++ b/aaaaaa/helper.py
+@@ -42,7 +42,9 @@ def change_torch_load():
+ def disable_safe_unpickle():
+     with (
+         patch.dict(os.environ, {"TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD": "1"}, clear=False),
+-        patch.object(cmd_opts, "disable_safe_unpickle", True),
++        # create=True: Forge Neo removed --disable-safe-unpickle, so cmd_opts has no such
++        # attribute and a plain patch.object raised AttributeError on every image.
++        patch.object(cmd_opts, "disable_safe_unpickle", True, create=True),
+     ):
+         yield
+ 

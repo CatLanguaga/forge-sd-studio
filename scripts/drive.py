@@ -44,17 +44,22 @@ _state = {
 }
 _lock = threading.Lock()
 
+_WEBUI_ROOT = os.path.dirname(os.path.dirname(EXT_DIR))  # extensions/sd-studio -> raiz del WebUI
+
+# Valores iniciales de drive.json (se crea en el primer arranque; lo que diga ese archivo manda).
+# La subida necesita un script propio: "uploader" (idempotente, imprime "  OK  " por archivo) y
+# "state" (JSON con los nombres ya subidos). Sin ellos la Nube solo explora el remoto de rclone.
 _DEFAULTS = {
-    "rclone": r"C:\Users\USER\AppData\Local\Programs\rclone\rclone.exe",
+    "rclone": "rclone",  # en el PATH, o ruta completa al .exe
     "remote": "gdrive:",
     "base": "SD Generadas",
-    "uploader": r"C:\Users\USER\Documents\GitHub\forge-neo\extras\drive_upload\upload_to_drive.py",
-    "state": r"C:\Users\USER\Documents\GitHub\forge-neo\extras\drive_upload\state.json",
+    "uploader": "",
+    "state": "",
     "roots": [
-        r"C:\Users\USER\Documents\GitHub\forge-neo\outputs",
-        r"C:\Users\USER\Documents\GitHub\forge-neo\output",
+        os.path.join(_WEBUI_ROOT, "outputs"),
+        os.path.join(_WEBUI_ROOT, "output"),
     ],
-    "auto": True,
+    "auto": False,
     "interval": 180,
 }
 

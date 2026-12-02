@@ -499,6 +499,7 @@ async function loadServer() {
     // `model:<file>`; the built-in ones (LORA_ZONES), the -s variants and mediapipe are left out.
     S.adExtraModels = [];
     if (S.hasAD) {
+      AD_MAX_UNITS = Number((await serverModel().catch(() => null))?.ad_max_models) || AD_MAX_UNITS;
       const ad = await api('/adetailer/v1/ad_model').catch(() => null);
       const known = new Set(Object.values(LORA_ZONES).map((z) => z.model));
       S.adExtraModels = ((ad && ad.ad_model) || []).filter((m) => !known.has(m) && !/^mediapipe|^(face|hand|person)_yolov8s|^yolov8x-world/i.test(m));
@@ -1177,7 +1178,7 @@ const LORA_ZONES = {
   free: { label: 'Libre', model: 'yolov8x-worldv2.pt', order: 1 },
 };
 /** ADetailer units allowed per job (config.json ad_max_models; more args would overwrite other scripts' slots). */
-const AD_MAX_UNITS = 4;
+let AD_MAX_UNITS = 4; // loadServer() replaces it with the server value (ADetailer default: 2)
 /** Zone of a LoRA item ('all' when absent). */
 const loraZone = (l) => l.zone || 'all';
 /** True when the LoRA has an ADetailer zone (and ADetailer is available to apply it). */

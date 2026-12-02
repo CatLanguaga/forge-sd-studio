@@ -407,6 +407,32 @@ def _video_models() -> dict:
     return {"ok": not missing, "missing": missing, **found}
 
 
+_nsfw_bundled = None  # cache de lib/nsfw_router.py
+
+
+def _nsfw_router():
+    """
+    Modulo que clasifica prompts (rating, is_nsfw, positive_from_infotext).
+
+    Usa modules/nsfw_router.py si el servidor lo trae (fork con guardado en carpeta NSFW), para
+    que galeria y guardado coincidan. Si no, la copia lib/nsfw_router.py de esta extension, que
+    lee nsfw_terms.txt y sketchy_terms.txt de la raiz de la extension.
+    """
+    global _nsfw_bundled
+    try:
+        from modules import nsfw_router
+        return nsfw_router
+    except ImportError:
+        pass
+    if _nsfw_bundled is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("sdstudio_nsfw_router", os.path.join(EXT_DIR, "lib", "nsfw_router.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _nsfw_bundled = module
+    return _nsfw_bundled
+
+
 def _video_dir() -> str:
     """Folder Neo writes videos to (same rule as modules/images.py save_video)."""
     folder = getattr(shared.opts, "outdir_samples", "") or getattr(shared.opts, "outdir_videos", "") or "outputs/videos"
@@ -1102,7 +1128,9 @@ def on_app_started(_demo, app: FastAPI):
     async def server_model():
         """Checkpoint and VAE/TE modules the server will use for the next generation."""
         mods = [os.path.basename(m) for m in (getattr(shared.opts, "forge_additional_modules", None) or [])]
-        return {"title": shared.opts.sd_model_checkpoint, "modules": mods, "neo": _neo_main_entry() is not None}
+        return {"title": shared.opts.sd_model_checkpoint, "modules": mods, "neo": _neo_main_entry() is not None,
+                # /sdapi/v1/options does not list ADetailer's settings; same default ADetailer uses
+                "ad_max_models": shared.opts.data.get("ad_max_models", 2)}
 
     @app.get("/studio/api/compat")
     def model_compat():
@@ -1148,12 +1176,9 @@ def on_app_started(_demo, app: FastAPI):
             solo sirve para nublarla en la galeria, no cambia donde se guarda)
           - "nsfw": [bool, ...] (compatibilidad: rating == "nsfw")
         Del infotext solo cuenta el prompt positivo; `prompt` se usa cuando la imagen no tiene
-        infotext. 501 si el servidor no trae modules/nsfw_router.py (reForge).
+        infotext. Ver _nsfw_router() para saber que filtro se usa.
         """
-        try:
-            from modules import nsfw_router
-        except ImportError:
-            raise HTTPException(501, "el filtro NSFW solo existe en Forge Neo")
+        nsfw_router = _nsfw_router()
 
         # an older nsfw_router without rating(): only nsfw / sfw
         rate = getattr(nsfw_router, "rating", None) or (lambda t: "nsfw" if nsfw_router.is_nsfw(t) else "sfw")

@@ -9,3 +9,6 @@ drive.json
 .thumbs/
 nsfw.json
 inbox/
+lora_triggers.json
+lora_categories.json
+lora_favorites.json

@@ -1,0 +1,146 @@
+# Terminos "Sketchy": sugerente pero no NSFW (solo se mira el prompt positivo).
+#
+# No cambia donde se guarda la imagen: solo hace que SD Studio la muestre nublada en
+# "Mis creaciones". Si el prompt tambien coincide con nsfw_terms.txt, gana NSFW.
+#
+# Mismo formato que nsfw_terms.txt: una frase por linea, palabra completa, sin
+# distinguir mayusculas; "_" y "-" cuentan como espacio. Los plurales van aparte.
+# Las lineas con "!" son frases SEGURAS: se borran del prompt antes de buscar.
+# Los cambios se aplican sin reiniciar.
+
+# ---- generales
+suggestive
+seductive
+seductive smile
+sexy
+erotic
+ecchi
+lewd
+rating questionable
+rating sensitive
+questionable
+provocative
+sensual
+bedroom eyes
+sugerente
+provocativa
+sensual
+
+# ---- traje de bano
+swimsuit
+swimsuits
+one piece swimsuit
+competition swimsuit
+school swimsuit
+highleg swimsuit
+bikini
+bikinis
+micro bikini
+string bikini
+side tie bikini
+bikini top
+bikini bottom
+swimwear
+traje de baño
+traje de bano
+trajes de baño
+malla
+bañador
+banador
+
+# ---- ropa interior / lenceria
+lingerie
+underwear
+underwear only
+panties
+panty
+thong
+g string
+bra
+bra only
+strapless bra
+negligee
+babydoll
+garter belt
+garter straps
+garters
+fishnets
+corset
+lencería
+lenceria
+ropa interior
+bragas
+tanga
+sujetador
+brasier
+
+# ---- escote y piel
+cleavage
+large cleavage
+sideboob
+underboob
+side boob
+under boob
+midriff peek
+navel cutout
+cleavage cutout
+skindentation
+thigh gap
+escote
+canalillo
+
+# ---- transparencias / marcado
+see through
+see through clothes
+see through shirt
+wet clothes
+wet shirt
+covered nipples
+covered nipple
+covered erect nipples
+nipple outline
+nipples outline
+nipple bulge
+nipples through clothes
+nipples through clothing
+pezones marcados
+pezones cubiertos
+cameltoe
+transparente
+ropa mojada
+
+# ---- trajes y poses
+bunny suit
+playboy bunny
+reverse bunnysuit
+latex
+latex bodysuit
+bodysuit
+leotard
+highleg
+spread legs
+ass focus
+butt focus
+crotch focus
+breast focus
+panty shot
+pantyshot
+upskirt
+downblouse
+on bed
+lying on bed
+all fours
+bent over
+arched back
+undressing
+partially undressed
+open shirt
+unbuttoned shirt
+strap slip
+towel
+naked towel
+naked apron
+bathing
+showering
+onsen
+piernas abiertas

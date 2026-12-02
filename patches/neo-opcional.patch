@@ -1,0 +1,42 @@
+diff --git a/backend/patcher/clipvision.py b/backend/patcher/clipvision.py
+index c29a85d1..30d707aa 100644
+--- a/backend/patcher/clipvision.py
++++ b/backend/patcher/clipvision.py
+@@ -63,7 +63,11 @@ class ClipVisionModel:
+         return self.model.state_dict()
+ 
+     def encode_image(self, image):
+-        memory_management.load_model_gpu(self.patcher)
++        # SD Studio fix: force a full load. CLIP vision is a plain transformers module (no Forge
++        # lowvram casting), so a partial load on small GPUs (6 GB + SDXL + ControlNet) left some
++        # weights on CPU and forward() failed with "Expected all tensors to be on the same device";
++        # ControlNet swallowed the error and IP-Adapter was silently skipped.
++        memory_management.load_models_gpu([self.patcher], force_full_load=True)
+         pixel_values = clip_preprocess(image.to(self.load_device))
+         outputs = self.model(pixel_values=pixel_values, output_hidden_states=True)
+ 
+diff --git a/extensions-builtin/sd_forge_controlnet/lib_controlnet/api.py b/extensions-builtin/sd_forge_controlnet/lib_controlnet/api.py
+index c1b5e12b..6d200b8b 100644
+--- a/extensions-builtin/sd_forge_controlnet/lib_controlnet/api.py
++++ b/extensions-builtin/sd_forge_controlnet/lib_controlnet/api.py
+@@ -14,6 +14,7 @@ from .global_state import (
+     get_all_preprocessor_tags,
+     get_preprocessor,
+     select_control_type,
++    update_controlnet_filenames,
+ )
+ from .logging import logger
+ from .utils import judge_image_type
+@@ -40,7 +41,11 @@ def encode_np_to_base64(image):
+ 
+ def controlnet_api(_: gr.Blocks, app: FastAPI):
+     @app.get("/controlnet/model_list")
+-    async def model_list():
++    async def model_list(update: bool = False):
++        # SD Studio: ?update=true rescans the ControlNet folders (models added without restarting),
++        # same parameter as the original sd-webui-controlnet API.
++        if update:
++            update_controlnet_filenames()
+         up_to_date_model_list = get_all_controlnet_names()
+         logger.debug(up_to_date_model_list)
+         return {"model_list": up_to_date_model_list}

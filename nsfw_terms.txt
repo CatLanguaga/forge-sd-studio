@@ -1,0 +1,169 @@
+# Terminos que mandan un guardado a la carpeta NSFW (solo se mira el prompt positivo).
+#
+# Una frase por linea. Coincide por palabra completa, sin distinguir mayusculas;
+# "_" y "-" cuentan como espacio. Los plurales van aparte.
+# Las lineas con "!" son frases SEGURAS: se borran del prompt antes de buscar.
+# Los cambios se aplican sin reiniciar.
+
+# ---- seguras: pezon cubierto por ropa
+!covered nipples
+!covered nipple
+!covered erect nipples
+!covered puffy nipples
+!covered inverted nipples
+!clothed nipples
+!nipple outline
+!nipples outline
+!nipple bulge
+!nipples through clothes
+!nipples through clothing
+!nipples visible through clothes
+!nipples visible through clothing
+!erect nipples under clothes
+!nipples under clothes
+!pezones cubiertos
+!pezones marcados
+!pezones tapados
+
+# ---- generales
+nsfw
+explicit
+rating explicit
+uncensored
+porn
+hentai sex
+
+# ---- pezones al descubierto
+nipple
+nipples
+nipple slip
+nippleslip
+areola
+areolae
+areolas
+areola slip
+pezon
+pezón
+pezones
+
+# ---- genitales
+genitals
+genitalia
+pussy
+vagina
+vulva
+clitoris
+clit
+labia
+cervix
+uterus
+penis
+penises
+cock
+cocks
+dick
+erection
+testicles
+foreskin
+anus
+pubic hair
+futanari
+penile
+pene
+vergas
+verga
+polla
+coño
+vulva
+clítoris
+testiculos
+testículos
+genitales
+ano expuesto
+
+# ---- actos y fluidos
+sex
+sex toy
+sexual intercourse
+intercourse
+vaginal
+anal
+oral
+fellatio
+blowjob
+blow job
+deepthroat
+irrumatio
+cunnilingus
+anilingus
+paizuri
+titfuck
+titjob
+boobjob
+handjob
+hand job
+footjob
+thighjob
+buttjob
+assjob
+masturbation
+masturbating
+fingering
+penetration
+doggystyle
+doggy style
+missionary
+cowgirl position
+mating press
+gangbang
+group sex
+threesome
+orgy
+orgasm
+creampie
+cum
+cumshot
+cum on body
+cum in mouth
+cum in pussy
+ejaculation
+facial cumshot
+female ejaculation
+pussy juice
+precum
+bukkake
+dildo
+vibrator
+fuck
+fucking
+fucked
+rape
+bestiality
+sexo
+mamada
+felacion
+felación
+penetracion
+penetración
+masturbacion
+masturbación
+follando
+follar
+corrida
+semen
+
+# ---- desnudez
+nude
+nudity
+naked
+topless
+bottomless
+no panties
+exposed breasts
+bare breasts
+breasts out
+one breast out
+desnuda
+desnudo
+desnudez
+sin ropa
