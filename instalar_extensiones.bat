@@ -48,7 +48,7 @@ exit /b 0
 REM :clone <carpeta> <url> <commit> - autocrlf=false para que el parche coincida
 :clone
 git clone -c core.autocrlf=false "%~2" "extensions\%~1" || exit /b 1
-git -C "extensions\%~1" -c advice.detachedHead=false checkout "%~3" || exit /b 1
+git -C "extensions\%~1" checkout -B main "%~3" || exit /b 1
 exit /b 0
 
 :fail

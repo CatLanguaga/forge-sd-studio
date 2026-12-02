@@ -707,7 +707,7 @@ async function renameLora(name) {
 /** Re-render every visible LoRA grid (Models page + the "Agregar LoRAs" picker when open). */
 function refreshLoraGrids() {
   renderModelsPage();
-  if (!$('#picker').hidden && $('#picker-grid').className === 'card-grid' && $('#picker-title').textContent === 'Agregar LoRAs') renderLoraGrid($('#picker-grid'), $('#picker-search').value);
+  if (!$('#picker').hidden && $('#picker-grid').className === 'card-grid' && $('#picker-title').textContent === tr('Agregar LoRAs')) renderLoraGrid($('#picker-grid'), $('#picker-search').value);
 }
 
 /* ----------------------------------------------------------------------- LoRA categories */
@@ -1555,7 +1555,7 @@ function updateTaskActions(job) {
   const a = $('.task-actions', job.card); a.innerHTML = '';
   const btn = (label, ic, fn, title) => { const b = el('button', 'ghost-btn', (ic ? icon(ic) : '') + esc(label)); b.type = 'button'; if (title) b.title = title; b.onclick = fn; a.append(b); return b; };
   if (job.state === 'queued' || job.state === 'running') {
-    const ph = $('.placeholder', job.card); if (ph && job.state === 'running' && ph.textContent === 'En cola…') ph.textContent = 'Generando…';
+    const ph = $('.placeholder', job.card); if (ph && job.state === 'running' && ph.textContent === tr('En cola…')) ph.textContent = 'Generando…';
     if (job.state === 'running' && job.count > 1) btn('Saltar', '', () => api('/sdapi/v1/skip', {}).catch(() => {}), 'Saltar la imagen actual');
     btn('Cancelar', 'x', () => cancelJob(job));
   } else if (job.state === 'done') {
@@ -2066,7 +2066,7 @@ function renderCmpGrid(records) {
     const c = el('div', 'cmp-cell' + (r.fav ? ' fav' : ''));
     // Tooltip that tells apart cells from different generations: model, LoRAs (name:weight) and date.
     const loras = (r.params?.loras || []).map((l) => `${shortName(loraLabel(l.name))}:${l.weight}`).join(', ');
-    c.title = [shortName(r.model), loras && 'LoRAs: ' + loras, r.created && new Date(r.created).toLocaleString('es')].filter(Boolean).join('\n');
+    c.title = [shortName(r.model), loras && 'LoRAs: ' + loras, r.created && new Date(r.created).toLocaleString(LOCALE)].filter(Boolean).join('\n');
     // Full-resolution file (not the gallery thumbnail) so the synced zoom stays sharp; videos keep their poster.
     const img = el('img'); img.src = r.kind === 'video' ? thumbURL(r) : recURL(r); img.alt = ''; c.append(img);
     const bar = el('div', 'cmp-bar', `<span class="badge">Seed ${r.seed >= 0 ? r.seed : '—'}</span>`);
@@ -2332,7 +2332,7 @@ function dayLabel(t) {
   const diff = Math.round((today - d) / 864e5);
   if (diff === 0) return 'Hoy';
   if (diff === 1) return 'Ayer';
-  return d.toLocaleDateString('es', { day: 'numeric', month: 'short', year: 'numeric' });
+  return d.toLocaleDateString(LOCALE, { day: 'numeric', month: 'short', year: 'numeric' });
 }
 /**
  * Create a day group: sticky header (with "select day" checkbox and count) + masonry blocks.

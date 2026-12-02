@@ -73,6 +73,7 @@ svg { width: 1.15em; height: 1.15em; display: block; }
 
 .lora-chips { display: flex; flex-direction: column; gap: 8px; }
 .lora-chips:empty::before { content: "Ninguna activa"; color: var(--faint); font-size: 13px; }
+:lang(en) .lora-chips:empty::before { content: "None active"; } /* i18n.js sets lang="en" */
 .lora-chip { display: grid; grid-template-columns: 40px 1fr auto; gap: 10px; align-items: center; padding: 8px; background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--r-sm); }
 .lora-chip .thumb { width: 40px; height: 40px; border-radius: 8px; background: var(--panel-3) center/cover; }
 .lora-chip .name { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

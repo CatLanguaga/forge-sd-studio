@@ -1,66 +1,79 @@
-# SD Studio para Forge Neo
+# SD Studio for Forge Neo
 
-Interfaz propia, en español y de una sola página, para [Forge Neo](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo). Es una **extensión**: no incluye Forge, modelos ni LoRAs.
+A clean, single-page UI for [Forge Neo](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo), in **English and Spanish**. It is an **extension**: Forge, models and LoRAs are not included.
 
-Incluye generación (txt2img, img2img, hires), LoRAs con triggers, categorías y favoritas, edición por zona, personajes por zona, pose de referencia, historial con filtros y comparador, configs guardadas, PNG Info y video Wan 2.2 (experimental).
+It covers generation (txt2img, img2img, hires), LoRAs with triggers, categories and favorites, area editing, characters by region, reference pose, a history with filters and a comparer, saved configs, PNG Info and Wan 2.2 video (experimental).
 
-## Instalación
+## Install
 
-Desde la raíz de Forge Neo. **La carpeta debe llamarse `sd-studio`**:
+From the Forge Neo root. **The folder must be named `sd-studio`**:
 
 ```
 git clone https://github.com/CatLanguaga/forge-sd-studio extensions/sd-studio
 ```
 
-1. En `webui-user.bat`, agrega `--api --port 7861` a `COMMANDLINE_ARGS`. Si usas otro puerto, cambia `PORT` en `studio.bat`.
-2. Opcional: `extensions\sd-studio\instalar_extensiones.bat` (ADetailer y Forge Couple).
-3. Opcional: `extensions\sd-studio\descargar_pose.bat` (modelos de pose, ~6.2 GB).
-4. Arranca con `extensions\sd-studio\studio.bat`, o como siempre, y abre `http://127.0.0.1:7861/studio/`.
+1. In `webui-user.bat`, add `--api --port 7861` to `COMMANDLINE_ARGS`. If you use another port, change `PORT` in `studio.bat`.
+2. Optional: `extensions\sd-studio\instalar_extensiones.bat` (installs ADetailer and Forge Couple).
+3. Optional: `extensions\sd-studio\descargar_pose.bat` (downloads the pose models, ~6.2 GB).
+4. Start with `extensions\sd-studio\studio.bat`, or as usual, and open `http://127.0.0.1:7861/studio/`.
 
 > [!WARNING]
-> - `http://127.0.0.1:7861/` pasa a abrir Studio. La UI clásica queda en `/classic`.
-> - Studio puede **borrar LoRAs del disco** (pide confirmación) y, si configuras la Nube, **archivos locales y de Google Drive**. No expongas el puerto a internet.
+> - `http://127.0.0.1:7861/` now opens Studio. The classic UI moves to `/classic`.
+> - Studio can **delete LoRAs from disk** (it asks first) and, if you set up the Cloud view, **local and Google Drive files**. Do not expose the port to the internet.
 
-## Qué depende de otras extensiones
+## Language
 
-Studio detecta lo que hay en el servidor y desactiva lo que falta.
+The UI follows the browser language: Spanish if the browser is in Spanish, English otherwise. The **ES/EN** button in the sidebar switches it and reloads the page. Console messages, `.bat` files and code comments are mostly in Spanish.
 
-| Función | Necesita | Si falta |
+Spanish is the source language; the English texts live in `static/i18n.js`. To find untranslated texts:
+
+```
+npm install --no-save acorn acorn-walk parse5
+node tools/check_i18n.js
+```
+
+Technical names, prompts and CSS strings in its output are expected.
+
+## What depends on other extensions
+
+Studio detects what the server has and disables what is missing.
+
+| Feature | Needs | If missing |
 |---|---|---|
-| Generar, LoRAs, triggers, hires | Forge Neo | — |
-| Face fix, LoRAs por zona | [ADetailer](https://github.com/Bing-su/adetailer) + `patches/adetailer-neo.patch` | Desactivado. Sin el parche, ADetailer falla en Neo |
-| Personajes por zona, Agregar personaje | [sd-forge-couple](https://github.com/Haoming02/sd-forge-couple) | Desactivado |
-| Pose de referencia | ControlNet (integrado en Neo) + modelos de `descargar_pose.bat` | Desactivado |
-| Mantener personaje (experimental) | IP-Adapter (integrado) + modelos; con poca VRAM, también `patches/neo-opcional.patch` | Con poca VRAM puede omitirse sin avisar |
-| Refrescar modelos de ControlNet sin reiniciar | `patches/neo-opcional.patch` | Hay que reiniciar |
-| SFW / Sketchy / NSFW y nublado | Nada: usa `lib/nsfw_router.py` y los `*_terms.txt` de esta carpeta | — |
-| Personajes (biblioteca) | `characters.json` propio en esta carpeta | Lista vacía |
-| Nube (Google Drive) | [rclone](https://rclone.org/) con un remoto y `drive.json` | No conecta |
-| Video | Modelos Wan 2.2 y mucha memoria | Muestra qué falta |
+| Generate, LoRAs, triggers, hires | Forge Neo | — |
+| Face fix, LoRAs by area | [ADetailer](https://github.com/Bing-su/adetailer) + `patches/adetailer-neo.patch` | Disabled. Without the patch, ADetailer fails on Neo |
+| Characters by region, Add character | [sd-forge-couple](https://github.com/Haoming02/sd-forge-couple) | Disabled |
+| Reference pose | ControlNet (built into Neo) + the models from `descargar_pose.bat` | Disabled |
+| Keep character (experimental) | IP-Adapter (built in) + models; with low VRAM, also `patches/neo-opcional.patch` | With low VRAM it may be skipped silently |
+| Refresh ControlNet models without restarting | `patches/neo-opcional.patch` | Restart needed |
+| SFW / Sketchy / NSFW rating and blur | Nothing: uses `lib/nsfw_router.py` and the `*_terms.txt` files in this folder | — |
+| Characters (library) | Your own `characters.json` in this folder | Empty list |
+| Cloud (Google Drive) | [rclone](https://rclone.org/) with a remote, and `drive.json` | Does not connect |
+| Video | Wan 2.2 models and a lot of memory | Shows what is missing |
 
-Parches a mano, desde la raíz de Forge Neo:
+To apply the patches by hand, from the Forge Neo root:
 
 ```
 git apply extensions/sd-studio/patches/neo-opcional.patch
 git -C extensions/adetailer apply ../sd-studio/patches/adetailer-neo.patch
 ```
 
-El segundo solo hace falta si ya tenías ADetailer: el instalador no toca una carpeta existente.
+The second one is only needed if you already had ADetailer: the installer does not touch an existing folder.
 
-Base usada para los parches: Forge Neo `14223a4b`, ADetailer `3a599f5`, sd-forge-couple `c7884e8`. Con otras versiones pueden no aplicar. El código contempla reForge, pero la versión actual **no se probó** ahí.
+Patches are based on Forge Neo `14223a4b`, ADetailer `3a599f5` and sd-forge-couple `c7884e8`. They may not apply to other versions. The code supports reForge, but the current version was **not tested** there.
 
-## Nube
+## Cloud
 
-`drive.json` se crea en el primer arranque. Ajusta `rclone`, `remote` y `base`. La subida automática viene apagada y necesita un script de subida propio (`uploader` y `state`), que no se incluye; sin él solo se puede explorar el remoto.
+`drive.json` is created on first start. Set `rclone`, `remote` and `base`. Automatic upload is off by default and needs your own upload script (`uploader` and `state`), which is not included; without it you can only browse the remote.
 
-## Datos locales
+## Local data
 
-Git los ignora: `presets.json`, `lora_names.json`, `lora_triggers.json`, `lora_categories.json`, `lora_favorites.json`, `drive.json`, `nsfw.json`, `inbox/`, `.thumbs/`. El historial de imágenes vive en el navegador (IndexedDB).
+Ignored by git: `presets.json`, `lora_names.json`, `lora_triggers.json`, `lora_categories.json`, `lora_favorites.json`, `drive.json`, `nsfw.json`, `inbox/`, `.thumbs/`. The image history lives in the browser (IndexedDB).
 
-## Historial
+## History
 
-Los commits vienen de un repo privado con todo Forge Neo. Se extrajo solo la extensión y se quitaron configuraciones y rutas personales, así que algunos mensajes mencionan archivos que no están aquí.
+The commits come from a private repo that holds the whole Forge Neo tree. Only the extension was extracted, and personal configs and paths were removed, so some messages mention files that are not here.
 
-## Licencia
+## License
 
-[AGPL-3.0](LICENSE), la misma de Forge Neo. ADetailer y sd-forge-couple se descargan de sus repos y conservan sus licencias.
+[AGPL-3.0](LICENSE), same as Forge Neo. ADetailer and sd-forge-couple are downloaded from their own repos and keep their licenses.

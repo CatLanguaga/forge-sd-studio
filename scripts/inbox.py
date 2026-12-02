@@ -28,6 +28,8 @@ import re
 import time
 import uuid
 
+from pydantic import BaseModel
+
 EXT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INBOX_DIR = os.path.join(EXT_DIR, "inbox")
 MAX_AGE_S = 7 * 24 * 3600  # lo que nadie importo en una semana se borra al arrancar
@@ -156,6 +158,16 @@ def _cleanup() -> None:
             pass
 
 
+class AckBody(BaseModel):
+    """
+    Body de POST /studio/api/inbox/ack: nombres ya importados (o descartados) por Studio.
+
+    A nivel de modulo a proposito: con `from __future__ import annotations` FastAPI no resuelve una
+    clase local de register() y respondia 422, asi que el inbox nunca se vaciaba.
+    """
+    names: list[str] = []
+
+
 def register(app) -> None:
     """Agrega las rutas /studio/api/inbox* a la app FastAPI de Forge.
 
@@ -164,11 +176,6 @@ def register(app) -> None:
     """
     from fastapi import HTTPException
     from fastapi.responses import FileResponse
-    from pydantic import BaseModel
-
-    class AckBody(BaseModel):
-        """Body de POST /studio/api/inbox/ack: nombres ya importados (o descartados) por Studio."""
-        names: list[str] = []
 
     _cleanup()
 
