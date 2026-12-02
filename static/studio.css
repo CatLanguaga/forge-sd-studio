@@ -440,7 +440,7 @@ select:hover, .field .num:hover { border-color: var(--line-2); }
 .switch-row .sw-text b { font-size: 13.5px; font-weight: 600; }
 .switch-row .sw-text small { font-size: 11.5px; color: var(--faint); }
 .switch-row.disabled { opacity: .5; cursor: not-allowed; }
-.switch { appearance: none; flex: none; width: 38px; height: 22px; margin: 0; border-radius: 999px; background: var(--panel-3); border: 1px solid var(--line-2); position: relative; cursor: inherit; transition: background .15s; }
+input.switch { appearance: none; flex: none; width: 38px; height: 22px; margin: 0; border-radius: 999px; background: var(--panel-3); border: 1px solid var(--line-2); position: relative; cursor: inherit; transition: background .15s; }
 .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--muted); transition: transform .15s, background .15s; }
 .switch:checked { background: var(--grad); border-color: transparent; }
 .switch:checked::after { transform: translateX(16px); background: #fff; }
@@ -563,3 +563,38 @@ select:hover, .field .num:hover { border-color: var(--line-2); }
 .cat-menu .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--cat); flex: none; }
 .cat-custom { --cat: #facc15; }
 .cat-menu .cat-new { color: var(--accent); border-top: 1px solid var(--line); border-radius: 0 0 7px 7px; margin-top: 2px; }
+
+/* ---------------- Personajes por zona / Agregar personaje (couple.js) ---------------- */
+.couple-opts { display: flex; justify-content: space-between; gap: 8px; margin: 10px 0; }
+.couple-preview { position: relative; display: flex; margin: 0 auto 10px; border: 1px solid var(--line-2); border-radius: 8px; overflow: hidden; touch-action: none; user-select: none; }
+.couple-preview.rows { flex-direction: column; }
+.couple-preview > div { display: grid; place-items: center; min-width: 0; min-height: 0; font-weight: 600; }
+.couple-preview .r0 { background: rgba(139, 92, 246, .35); }
+.couple-preview .r1 { background: rgba(52, 211, 153, .3); }
+.couple-preview .r2 { background: rgba(251, 191, 36, .3); }
+.couple-preview .r3 { background: rgba(248, 113, 113, .3); }
+.couple-bar { position: absolute; background: linear-gradient(var(--text), var(--text)) center / 2px 100% no-repeat; }
+.couple-preview.cols .couple-bar { top: 0; bottom: 0; width: 14px; margin-left: -7px; cursor: ew-resize; }
+.couple-preview.rows .couple-bar { left: 0; right: 0; height: 14px; margin-top: -7px; cursor: ns-resize; background-size: 100% 2px; }
+.couple-region { margin-bottom: 8px; padding-left: 8px; border-left: 3px solid var(--line-2); }
+.couple-region.r0 { border-color: #8b5cf6; }
+.couple-region.r1 { border-color: #34d399; }
+.couple-region.r2 { border-color: #fbbf24; }
+.couple-region.r3 { border-color: #f87171; }
+.couple-region textarea { width: 100%; }
+.zone-fields { display: flex; flex-direction: column; gap: 10px; }
+.zone-fields[hidden] { display: none; }
+
+/* ---------------- comparador: deslizador A/B y diferencias ---------------- */
+.cmp-ab { display: flex; align-items: center; gap: 8px; font-size: 13px; white-space: nowrap; }
+.cmp-ab[hidden] { display: none; }
+.cmp-layer { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.cmp-cut { position: absolute; top: 0; bottom: 0; width: 24px; margin-left: -12px; cursor: ew-resize; z-index: 3; background: linear-gradient(#fff, #fff) center / 2px 100% no-repeat; }
+.cmp-tag { position: absolute; top: 10px; z-index: 2; padding: 3px 9px; border-radius: 7px; background: rgba(0, 0, 0, .65); font-size: 12px; pointer-events: none; }
+.cmp-tag.a { left: 10px; }
+.cmp-tag.b { right: 10px; }
+.cmp-diff { max-height: 32vh; overflow: auto; border-top: 1px solid var(--line); padding: 8px 14px; font-size: 12px; }
+.cmp-diff[hidden] { display: none; }
+.cmp-diff table { border-collapse: collapse; width: 100%; }
+.cmp-diff th, .cmp-diff td { text-align: left; vertical-align: top; padding: 4px 8px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.cmp-diff th { color: var(--muted); font-weight: 500; white-space: nowrap; }

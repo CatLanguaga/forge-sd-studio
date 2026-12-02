@@ -231,6 +231,7 @@ const DEFAULTS = {
   sampler: 'DPM++ 2M', scheduler: 'Karras', steps: 28, cfg: 6, clip: 2,
   hires: true, hrScale: 1.5, hrDenoise: 0.35, hrSteps: 14, hrUpscaler: '', adetailer: false, adDenoise: 0.4, adConfidence: 0.3,
   subseed: -1, subseedStrength: 0, loras: [], vae: 'Automatic',
+  couple: null, // Personajes por zona (couple.js coupleDefault); null and not an object: DEFAULTS is copied shallowly
   baseDenoise: 0.45, baseMode: 'edit', baseSize: 'image', baseFit: 1,
   poseWeight: 0.9, ipaOn: true, ipaWeight: 0.7, // Pose de referencia (ControlNet OpenPose / IP-Adapter)
   ...VID_DEFAULTS(),
@@ -248,7 +249,7 @@ function VID_DEFAULTS() {
 }
 const ADV_KEYS = ['sampler', 'scheduler', 'steps', 'cfg', 'clip', 'subseed', 'subseedStrength', 'hrScale', 'hrDenoise', 'hrSteps', 'adDenoise', 'adConfidence'];
 const VID_ADV_KEYS = ['vidSteps', 'vidShift', 'vidLora', 'vidCfg'];
-const KIND_LABEL = { txt2img: 'Generar', img2img: 'Transformar', upscale: 'Upscale x2', refine: 'Refinar', fix: 'Caras/manos', variation: 'Variación', zone: 'Zona', upload: 'Subida', video: 'Video', api: 'Por API' };
+const KIND_LABEL = { txt2img: 'Generar', img2img: 'Transformar', upscale: 'Upscale x2', refine: 'Refinar', fix: 'Caras/manos', variation: 'Variación', zone: 'Zona', addchar: 'Personaje +', upload: 'Subida', video: 'Video', api: 'Por API' };
 /** Wan output size per quality: target pixel area (long×short side of the 16:9 reference). */
 const VID_RES = { 480: 832 * 480, 576: 1024 * 576, 720: 1280 * 720 };
 const VID_FPS = 16; // fixed in Forge Neo (modules/images.py save_video)
@@ -259,7 +260,7 @@ const isVideoLora = (name) => /lightx2v|wan2[._-]?[12]/i.test(String(name || '')
 const S = {
   st: { ...DEFAULTS, ...store.get('studio.settings', {}) },
   models: [], vaes: [], loras: [], loraNames: {}, loraCats: {}, loraFavs: new Set(), samplers: [], schedulers: [], upscalers: [],
-  hasAD: false, apiOk: false, model: '', ultra: '',
+  hasAD: false, hasCouple: false, apiOk: false, model: '', ultra: '',
   neo: false, // true when the server is Forge Neo (detected in loadVaes(): no /sdapi/v1/sd-vae route)
   queue: [], running: null, lastRecord: null, coverBust: Date.now(),
   previews: null, // {checkpoint:Set, lora:Set} of names with a cover; null = unknown -> always try
@@ -342,7 +343,7 @@ function syncUI() {
   $('#hires-fields').hidden = !st.hires; $('#ad-fields').hidden = !st.adetailer;
   $('#hires-off-note').hidden = st.hires; $('#ad-off-note').hidden = st.adetailer;
   $('#ad-wrap').hidden = !S.hasAD;
-  renderBase(); renderPose(); renderSeedLast();
+  renderBase(); renderPose(); renderSeedLast(); renderCouple();
   renderLoraChips();
   setStatus();
 }
@@ -427,7 +428,7 @@ function bindInputs() {
     toast('Avanzado restablecido.');
   };
   $('#seed-last').onclick = () => { if (S.lastRecord?.seed >= 0) { S.st.seed = S.lastRecord.seed; syncUI(); persist(); } };
-  bindBase(); bindPose();
+  bindBase(); bindPose(); bindCouple();
   $('#sampler').onchange = (e) => { S.st.sampler = e.target.value; persist(); };
   $('#scheduler').onchange = (e) => { S.st.scheduler = e.target.value; persist(); };
   $('#hr-upscaler').onchange = (e) => { S.st.hrUpscaler = e.target.value; persist(); };
@@ -493,6 +494,7 @@ async function loadServer() {
     const imgLoras = loras.filter((l) => !isVideoLora(l.name));
     Object.assign(S, { models: imgModels, allModels: models, vaes, loras: imgLoras, allLoras: loras, loraNames, samplers, schedulers, upscalers, apiOk: true });
     S.hasAD = [...(scripts.txt2img || [])].some((n) => /adetailer/i.test(n));
+    S.hasCouple = ['txt2img', 'img2img'].every((k) => (scripts[k] || []).includes('forge couple'));
     // Extra ADetailer detectors (e.g. an NSFW YOLO dropped in models/adetailer) become zone options
     // `model:<file>`; the built-in ones (LORA_ZONES), the -s variants and mediapipe are left out.
     S.adExtraModels = [];
@@ -897,6 +899,8 @@ function renderLoraChips() {
       b.onclick = () => hxLoraInfo(l.name);
       t.append(b);
     }
+    const place = zoneOnly ? null : triggerPlaceRow(trigger); // Personajes por zona
+    if (place) chip.append(place);
     words.forEach((w) => { const b = el('button', '', esc(w)); b.type = 'button'; b.title = 'Agregar al prompt'; b.onclick = () => addToPrompt(w); t.append(b); });
     chip.append(t);
     box.append(chip);
@@ -952,8 +956,8 @@ function setLoraZone(l, zone, mode) {
   if (trig && wasOnly && !isOnly && !promptHas(trig)) prependToPrompt(trig);
   renderLoraChips(); persist();
 }
-/** Prompt pieces (comma separated, trimmed, empties dropped). */
-const promptParts = () => S.st.prompt.split(',').map((s) => s.trim()).filter(Boolean);
+/** Prompt pieces (comma separated, trimmed, empties dropped), regions of "Personajes por zona" included. */
+const promptParts = () => [S.st.prompt, ...(coupleOf(S.st)?.regions || []).map((r) => r.prompt)].join(',').split(',').map((s) => s.trim()).filter(Boolean);
 /** True when `word` is one of the prompt's comma-separated pieces (case-insensitive). */
 function promptHas(word) {
   const w = String(word || '').trim().toLowerCase();
@@ -974,7 +978,9 @@ function prependToPrompt(word) {
 /** Remove every comma-separated piece equal to `word` (case-insensitive); the rest stays as written. */
 function removeFromPrompt(word) {
   const w = String(word || '').trim().toLowerCase();
-  S.st.prompt = S.st.prompt.split(',').filter((s) => s.trim().toLowerCase() !== w).join(',').replace(/^\s*,\s*/, '').trim();
+  const strip = (text) => text.split(',').filter((s) => s.trim().toLowerCase() !== w).join(',').replace(/^\s*,\s*/, '').trim();
+  S.st.prompt = strip(S.st.prompt);
+  (coupleOf(S.st)?.regions || []).forEach((r) => { r.prompt = strip(r.prompt); });
   syncUI(); persist();
 }
 /**
@@ -1216,8 +1222,9 @@ function zoneGroups(st) {
   });
   return groups;
 }
+/** Prompt sent to the server: scene + one line per region with "Personajes por zona", then the LoRA tags. */
 function fullPrompt(st) {
-  return [st.prompt.trim(), loraTags(st)].filter(Boolean).join(' ');
+  return [coupleOf(st) ? couplePieces(st).join('\n') : st.prompt.trim(), loraTags(st)].filter(Boolean).join(' ');
 }
 /**
  * Scheduler for passes that start from an existing image (ADetailer, hires fix, img2img).
@@ -1260,7 +1267,8 @@ function adArgs(skipImg2img, st = S.st, faceFix = st.adetailer) {
   const units = []; // [order, unit]
   if (faceFix || faceG) {
     // Empty ad_prompt = inherit the image prompt (behaviour without zone LoRAs).
-    units.push([LORA_ZONES.face.order, { ...unit(LORA_ZONES.face.model), ...(faceG && faceG.extra ? { ad_prompt: `[PROMPT], ${faceG.extra}` } : {}) }]);
+    const facePrompt = coupleAdPrompt(st, faceG?.extra) || (faceG && faceG.extra ? `[PROMPT], ${faceG.extra}` : '');
+    units.push([LORA_ZONES.face.order, { ...unit(LORA_ZONES.face.model), ...(facePrompt ? { ad_prompt: facePrompt } : {}) }]);
   }
   if (faceFix || handG) {
     const handPrompt = 'detailed hand, five fingers, detailed fingers, correct hand anatomy';
@@ -1277,7 +1285,7 @@ function adArgs(skipImg2img, st = S.st, faceFix = st.adetailer) {
     }]);
   }
   // Body, free (YOLO-World + classes) and extra detectors.
-  groups.forEach((g) => units.push([g.order, { ...unit(g.model), ad_prompt: g.extra ? `[PROMPT], ${g.extra}` : '[PROMPT]', ...(g.classes ? { ad_model_classes: g.classes } : {}) }]));
+  groups.forEach((g) => units.push([g.order, { ...unit(g.model), ad_prompt: coupleAdPrompt(st, g.extra) || (g.extra ? `[PROMPT], ${g.extra}` : '[PROMPT]'), ...(g.classes ? { ad_model_classes: g.classes } : {}) }]));
   if (!units.length) return null;
   if (units.length > AD_MAX_UNITS) throw new Error(`Demasiadas zonas de ADetailer: ${units.length} (máximo ${AD_MAX_UNITS}). Junta LoRAs en la misma zona o apaga Face fix.`);
   units.sort((a, b) => a[0] - b[0]);
@@ -1294,6 +1302,10 @@ function commonPayload(st) {
   if (st.subseedStrength > 0) Object.assign(p, { subseed: st.subseed >= 0 ? st.subseed : -1, subseed_strength: st.subseedStrength });
   // Face fix or zone LoRAs -> ADetailer units (adArgs throws if they exceed AD_MAX_UNITS; generate() checks first).
   if (S.hasAD && (st.adetailer || hasZoneLoras(st))) { const ad = adArgs(false, st); if (ad) p.alwayson_scripts = ad; }
+  if (coupleOf(st)) {
+    p.alwayson_scripts = { ...(p.alwayson_scripts || {}), ...coupleArgs(st) };
+    Object.assign(p.override_settings, coupleOverride(st));
+  }
   return p;
 }
 /** Output size for img2img: base image scaled to ~1 MP (SDXL native) or the chosen format. */
@@ -1375,6 +1387,8 @@ function generate() {
   // Validate the ADetailer units now (too many zones) instead of failing inside the queue.
   if (S.hasAD && (st.adetailer || hasZoneLoras(st))) { try { adArgs(false, st); } catch (err) { toast(err.message, 'err'); return; } }
   const route = poseRoute(st);
+  const cErr = coupleError(st, route);
+  if (cErr) { toast(cErr, 'err'); return; }
   if (usesImg2img(st)) {
     const [w, h] = baseSize(st); const payload = img2imgPayload(st, route);
     const title = (route !== 'none' ? '[pose] ' : '') + (st.prompt || 'Imagen base');
@@ -1514,6 +1528,8 @@ async function collectTxt2img(job, res) {
     const r = { id: uid(), created: Date.now() + i, kind: job.kind, blob, w, h, seed: seeds[i] ?? -1, model: S.model, vae: job.st.vae || 'Automatic', infotext: texts[i] || '', params: st, parent: job.parent || null, fav: false };
     await DB.put(r); out.push(r);
   }
+  // Forge Couple interrupts the job on error and the API still answers 200.
+  if (texts.some((x) => /forge_couple: ERROR/.test(x))) toast('Forge Couple falló: imagen incompleta. Mira la consola de Forge.', 'err');
   if (out.length) { S.lastRecord = out[0]; renderSeedLast(); }
   return out;
 }
@@ -1615,7 +1631,8 @@ async function improve(r, mode) {
   if (!S.apiOk) { toast('Sin conexión con la API.', 'err'); return; }
   const src = await blobToDataURL(r.blob);
   const st = { ...DEFAULTS, ...(r.params || {}) };
-  const base = { prompt: fullPrompt(st), negative_prompt: st.negative, sampler_name: st.sampler, scheduler: partialScheduler(st.scheduler), cfg_scale: st.cfg, init_images: [src], save_images: true, send_images: true, override_settings: { CLIP_stop_at_last_layers: st.clip, sd_vae: vaeOverride(resolveVae(r.vae || st.vae) || S.st.vae) } };
+  const base = { prompt: fullPrompt(st), negative_prompt: st.negative, sampler_name: st.sampler, scheduler: partialScheduler(st.scheduler), cfg_scale: st.cfg, init_images: [src], save_images: true, send_images: true, override_settings: { CLIP_stop_at_last_layers: st.clip, sd_vae: vaeOverride(resolveVae(r.vae || st.vae) || S.st.vae), ...coupleOverride(st) } };
+  const regions = coupleOf(st) ? { alwayson_scripts: coupleArgs(st) } : {}; // keep the characters apart in the new pass too
   let job;
   if (mode === 'upscale') {
     job = { kind: 'upscale', title: `${r.w}×${r.h} → ${r.w * 2}×${r.h * 2} (${S.ultra})`, count: 1, ar: r.w / r.h, st, parent: r.id,
@@ -1625,7 +1642,7 @@ async function improve(r, mode) {
     const k = Math.min(1.5, 2048 / Math.max(r.w, r.h));
     const w = r8(r.w * Math.max(1, k)), h = r8(r.h * Math.max(1, k));
     job = { kind: 'refine', title: `Refinar ${r.w}×${r.h} → ${w}×${h}`, count: 1, ar: w / h, st: { ...st, width: w, height: h }, parent: r.id,
-      exec: () => api('/sdapi/v1/img2img', { ...base, width: w, height: h, steps: 24, denoising_strength: 0.3, seed: r.seed ?? -1,
+      exec: () => api('/sdapi/v1/img2img', { ...base, ...regions, width: w, height: h, steps: 24, denoising_strength: 0.3, seed: r.seed ?? -1,
         override_settings: { ...base.override_settings, upscaler_for_img2img: S.ultra } }) };
   } else if (mode === 'fix') {
     job = { kind: 'fix', title: 'Arreglar caras y manos', count: 1, ar: r.w / r.h, st, parent: r.id,
@@ -1633,7 +1650,7 @@ async function improve(r, mode) {
   } else if (mode === 'variation') {
     const d = +$('#var-strength').value;
     job = { kind: 'variation', title: `Variación (cambio ${d})`, count: 1, ar: r.w / r.h, st: { ...st, width: r.w, height: r.h }, parent: r.id,
-      exec: () => api('/sdapi/v1/img2img', { ...base, width: r8(r.w), height: r8(r.h), steps: st.steps, denoising_strength: d, seed: -1 }) };
+      exec: () => api('/sdapi/v1/img2img', { ...base, ...regions, width: r8(r.w), height: r8(r.h), steps: st.steps, denoising_strength: d, seed: -1 }) };
   }
   closeLightbox(); showView('generate');
   enqueue(job);
@@ -1655,6 +1672,8 @@ const ZONE = {
   drag: null,       // { x, y, snap } while a pointer is down
   negEdited: false, // user typed in the negative -> stop regenerating it
   count: 1,
+  mode: 'edit',     // 'edit' | 'add' (Agregar personaje, couple.js)
+  extended: false,  // canvas widened by zoneExtend()
 };
 const ZONE_UNDO = 20;
 const ZONE_RGBA = '#ef4444'; // mask paint color on screen; exported as white
@@ -1682,26 +1701,39 @@ function zoneNegative(st, withLoras) {
   return [st.negative?.trim(), ZONE_ANTI_TWIN, withLoras ? '' : ZONE_ANTI_PERSON].filter(Boolean).join(', ');
 }
 
-/** Opens the zone editor for history record `r` (on top of the lightbox). */
-async function openZoneEditor(r) {
+/**
+ * Opens the zone editor for history record `r` (on top of the lightbox).
+ * @param {object} r
+ * @param {'edit'|'add'} [mode]  'add' = Agregar personaje (couple.js)
+ */
+async function openZoneEditor(r, mode = 'edit') {
   if (!S.apiOk) { toast('Sin conexión con la API.', 'err'); return; }
-  ZONE.r = r; ZONE.undo = []; ZONE.negEdited = false;
+  ZONE.r = r; ZONE.negEdited = false;
   const st = { ...DEFAULTS, ...(r.params || {}) };
+  if (!(await zoneLoadImage(r))) return;
+  $('#zone-loras').checked = false;
+  $('#zone-neg').value = zoneNegative(st, false);
+  fillAddFields(st);
+  setZoneMode(mode);
+  $('#zone').hidden = false;
+  fitZoneCanvas();
+  $(ZONE.mode === 'add' ? '#add-prompt' : '#zone-prompt').focus();
+}
+/** (Re)draws the record's image on the canvas pair with an empty mask. @returns {Promise<boolean>} */
+async function zoneLoadImage(r) {
   const img = new Image();
   const url = URL.createObjectURL(r.blob);
   await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = url; }).catch(() => null);
   URL.revokeObjectURL(url);
-  if (!img.naturalWidth) { toast('No se pudo abrir la imagen.', 'err'); return; }
+  if (!img.naturalWidth) { toast('No se pudo abrir la imagen.', 'err'); return false; }
   const w = img.naturalWidth, h = img.naturalHeight;
   const ci = $('#zone-img'), cm = $('#zone-mask');
   ci.width = cm.width = w; ci.height = cm.height = h;
   ci.getContext('2d').drawImage(img, 0, 0);
   cm.getContext('2d').clearRect(0, 0, w, h);
-  $('#zone-loras').checked = false;
-  $('#zone-neg').value = zoneNegative(st, false);
-  $('#zone').hidden = false;
+  ZONE.undo = []; ZONE.extended = false;
   fitZoneCanvas();
-  $('#zone-prompt').focus();
+  return true;
 }
 
 /** Scales the canvas pair (CSS size only) to fit the stage; drawing stays in image pixels. */
@@ -1779,14 +1811,15 @@ function bindZoneEditor() {
   $('#zone-denoise').oninput = (e) => setDenoise(e.target.value);
   $('#zone-pad').oninput = (e) => { $('#zone-pad-o').textContent = e.target.value + ' px'; };
   $$('#zone-count [data-n]').forEach((b) => b.onclick = () => {
-    ZONE.count = +b.dataset.n; $$('#zone-count [data-n]').forEach((x) => x.classList.toggle('active', x === b));
+    zoneSetCount(+b.dataset.n);
   });
 
   $('#zone-neg').oninput = () => { ZONE.negEdited = true; };
   $('#zone-loras').onchange = (e) => {
     if (!ZONE.negEdited) $('#zone-neg').value = zoneNegative({ ...DEFAULTS, ...(ZONE.r?.params || {}) }, e.target.checked);
   };
-  $('#zone-apply').onclick = applyZoneEdit;
+  $('#zone-apply').onclick = () => (ZONE.mode === 'add' ? applyAddChar() : applyZoneEdit());
+  bindAddChar();
   window.addEventListener('resize', fitZoneCanvas);
 
   document.addEventListener('keydown', (e) => {
@@ -1937,6 +1970,7 @@ function bindLightbox() {
   };
   $$('[data-improve]').forEach((b) => b.onclick = () => improve(LB.list[LB.i], b.dataset.improve));
   $('#lb-zone').onclick = () => openZoneEditor(LB.list[LB.i]);
+  $('#lb-addchar').onclick = () => openZoneEditor(LB.list[LB.i], 'add');
   $('#var-strength').oninput = (e) => { $('#var-o').textContent = e.target.value; };
   $('#lb-base').onclick = () => { const r = LB.list[LB.i]; closeLightbox(); setBase(r.blob, 'De mis creaciones'); };
   $('#lb-reuse').onclick = async () => {
@@ -1947,9 +1981,9 @@ function bindLightbox() {
   $('#lb-prompt').onclick = () => {
     const r = LB.list[LB.i]; closeLightbox();
     // Older records may lack params.prompt: fall back to the saved infotext.
-    let { prompt, negative } = r.params || {};
-    if (prompt === undefined && r.infotext) ({ prompt, negative } = infotextToSettings(parseInfotext(r.infotext)));
-    applyPromptOnly(prompt, negative);
+    let { prompt, negative, couple } = r.params || {};
+    if (prompt === undefined && r.infotext) ({ prompt, negative, couple } = infotextToSettings(parseInfotext(r.infotext)));
+    applyPromptOnly(prompt, negative, couple);
   };
   $('#lb-seed').onclick = () => {
     const r = LB.list[LB.i];
@@ -1965,11 +1999,61 @@ function bindLightbox() {
 }
 
 /* ======================================================================= compare */
-const CMP = { cells: [], s: 1, x: 0, y: 0 };
+const CMP = { cells: [], s: 1, x: 0, y: 0, list: [], mode: 'grid', a: 0, b: 1, cut: 50 };
+/** Opens the comparator. Views: 'grid' (all side by side) and 'slider' (A over B with a draggable cut). */
 function openCompare(records) {
+  Object.assign(CMP, { list: records, a: 0, b: 1, cut: 50 });
+  const label = (r, i) => `${i + 1} · ${r.seed >= 0 ? 'seed ' + r.seed : KIND_LABEL[r.kind] || r.kind}`;
+  ['#cmp-a', '#cmp-b'].forEach((id) => fillSelect(id, records.map((_, i) => String(i)), records.map(label)));
+  $('#compare').hidden = false;
+  renderCmpDiff(); setCmpMode('grid');
+}
+/** Repaints the chosen view with the zoom reset. @param {'grid'|'slider'} mode */
+function setCmpMode(mode) {
+  CMP.mode = mode;
+  $$('[data-cmp-mode]').forEach((b) => b.classList.toggle('active', b.dataset.cmpMode === mode));
+  $('#cmp-ab').hidden = mode !== 'slider';
+  if (mode === 'slider') renderCmpSlider(); else renderCmpGrid(CMP.list);
+}
+/** One cell with both images stacked; the top one (A) is clipped at CMP.cut %. */
+function renderCmpSlider() {
+  const grid = $('#compare-grid'); grid.innerHTML = ''; grid.style.gridTemplateColumns = 'minmax(0, 1fr)';
+  CMP.cells = []; CMP.s = 1; CMP.x = 0; CMP.y = 0;
+  $('#cmp-a').value = CMP.a; $('#cmp-b').value = CMP.b;
+  const cell = el('div', 'cmp-cell cmp-slide');
+  [[CMP.b, 'b'], [CMP.a, 'a']].forEach(([i, k]) => {
+    const r = CMP.list[i], layer = el('div', 'cmp-layer ' + k), img = el('img');
+    img.src = r.kind === 'video' ? thumbURL(r) : recURL(r); img.alt = ''; layer.append(img); cell.append(layer);
+    CMP.cells.push({ el: layer, img, r });
+  });
+  cell.append(el('span', 'cmp-tag a', `A · ${CMP.a + 1}`), el('span', 'cmp-tag b', `B · ${CMP.b + 1}`), el('i', 'cmp-cut'));
+  grid.append(cell); setCmpCut(CMP.cut); applyCmp();
+}
+/** @param {number} pct  0-100, where the cut line is (screen space: it does not move with the zoom) */
+function setCmpCut(pct) {
+  CMP.cut = Math.min(100, Math.max(0, pct));
+  $('.cmp-layer.a').style.clipPath = `inset(0 ${100 - CMP.cut}% 0 0)`; $('.cmp-cut').style.left = CMP.cut + '%';
+}
+/** Table with only what changes between the compared images: parameters, and prompt tags not shared by all. */
+function renderCmpDiff() {
+  const infos = CMP.list.map((r) => parseInfotext(r.infotext) || { prompt: r.params?.prompt || '', negative: r.params?.negative || '', params: {} });
+  const rows = [], skip = /^(Version|Hashes|Lora hashes|Model hash|ADetailer version)$/;
+  [...new Set(infos.flatMap((i) => Object.keys(i.params)))].filter((k) => !skip.test(k)).forEach((k) => {
+    const v = infos.map((i) => i.params[k] ?? '—'); if (new Set(v).size > 1) rows.push([k, v]);
+  });
+  [['Prompt: no común', 'prompt'], ['Negativo: no común', 'negative']].forEach(([label, key]) => {
+    const sets = infos.map((i) => new Set(i[key].replace(/<lora:[^>]+>/g, ',$&,').split(/[,\n]/).map((s) => s.trim()).filter(Boolean)));
+    const v = sets.map((s) => [...s].filter((x) => !sets.every((o) => o.has(x))).join(', ') || '—');
+    if (v.some((x) => x !== '—')) rows.push([label, v]);
+  });
+  $('#cmp-diff').innerHTML = rows.length
+    ? `<table><tr><th></th>${CMP.list.map((_, i) => `<th>${i + 1}</th>`).join('')}</tr>${rows.map(([k, v]) => `<tr><th>${esc(k)}</th>${v.map((x) => `<td>${esc(String(x))}</td>`).join('')}</tr>`).join('')}</table>`
+    : '<p class="muted">Mismos parámetros y prompt en todas.</p>';
+}
+function renderCmpGrid(records) {
   const box = $('#compare'); const grid = $('#compare-grid'); grid.innerHTML = '';
   const n = records.length; const ar = (records[0].w / records[0].h) || 0.75;
-  const vw = window.innerWidth, vh = window.innerHeight - 70;
+  const vw = window.innerWidth, vh = window.innerHeight - 70 - $('#cmp-diff').offsetHeight;
   let best = 1, bestSize = 0;
   for (let cols = 1; cols <= n; cols++) {
     const rows = Math.ceil(n / cols); const cw = vw / cols, ch = vh / rows;
@@ -1996,7 +2080,12 @@ function openCompare(records) {
 }
 function applyCmp() { CMP.cells.forEach((c) => { c.img.style.transform = `translate(${CMP.x}px, ${CMP.y}px) scale(${CMP.s})`; }); }
 function bindCompare() {
-  const grid = $('#compare-grid'); let drag = null;
+  const grid = $('#compare-grid'); let drag = null, cutting = false;
+  $$('[data-cmp-mode]').forEach((b) => b.onclick = () => setCmpMode(b.dataset.cmpMode));
+  $('#cmp-a').onchange = (e) => { CMP.a = +e.target.value; renderCmpSlider(); };
+  $('#cmp-b').onchange = (e) => { CMP.b = +e.target.value; renderCmpSlider(); };
+  $('#cmp-swap').onclick = () => { [CMP.a, CMP.b] = [CMP.b, CMP.a]; renderCmpSlider(); };
+  $('#cmp-diff-on').onchange = (e) => { $('#cmp-diff').hidden = !e.target.checked; setCmpMode(CMP.mode); };
   grid.addEventListener('wheel', (e) => {
     const cell = e.target.closest('.cmp-cell'); if (!cell) return; e.preventDefault();
     const rect = cell.getBoundingClientRect(); const px = e.clientX - rect.left, py = e.clientY - rect.top;
@@ -2005,9 +2094,11 @@ function bindCompare() {
     if (ns === 1) { CMP.x = 0; CMP.y = 0; }
     applyCmp();
   }, { passive: false });
-  grid.addEventListener('pointerdown', (e) => { if (e.target.closest('button') || !e.target.closest('.cmp-cell')) return; drag = { x: e.clientX - CMP.x, y: e.clientY - CMP.y }; grid.setPointerCapture(e.pointerId); });
-  grid.addEventListener('pointermove', (e) => { if (!drag) return; CMP.x = e.clientX - drag.x; CMP.y = e.clientY - drag.y; applyCmp(); });
-  grid.addEventListener('pointerup', () => { drag = null; });
+  grid.addEventListener('pointerdown', (e) => { if (e.target.closest('button') || !e.target.closest('.cmp-cell')) return; if (e.target.closest('.cmp-cut')) { cutting = true; grid.setPointerCapture(e.pointerId); return; } drag = { x: e.clientX - CMP.x, y: e.clientY - CMP.y }; grid.setPointerCapture(e.pointerId); });
+  grid.addEventListener('pointermove', (e) => {
+    if (cutting) { const b = $('.cmp-slide').getBoundingClientRect(); setCmpCut(((e.clientX - b.left) / b.width) * 100); return; }
+    if (!drag) return; CMP.x = e.clientX - drag.x; CMP.y = e.clientY - drag.y; applyCmp(); });
+  grid.addEventListener('pointerup', () => { drag = null; cutting = false; });
   grid.addEventListener('dblclick', () => { CMP.s = 1; CMP.x = 0; CMP.y = 0; applyCmp(); });
 }
 
@@ -2521,7 +2612,7 @@ async function importInbox() {
 }
 
 /* ======================================================================= configs (server-side presets) */
-const CONFIG_KEYS = ['prompt', 'negative', 'aspect', 'width', 'height', 'quality', 'count', 'seed', 'sampler', 'scheduler', 'steps', 'cfg', 'clip', 'hires', 'hrScale', 'hrDenoise', 'hrSteps', 'hrUpscaler', 'adetailer', 'adDenoise', 'adConfidence', 'subseed', 'subseedStrength', 'loras', 'vae'];
+const CONFIG_KEYS = ['prompt', 'negative', 'aspect', 'width', 'height', 'quality', 'count', 'seed', 'sampler', 'scheduler', 'steps', 'cfg', 'clip', 'hires', 'hrScale', 'hrDenoise', 'hrSteps', 'hrUpscaler', 'adetailer', 'adDenoise', 'adConfidence', 'subseed', 'subseedStrength', 'loras', 'vae', 'couple'];
 function snapshot(src) { const o = {}; CONFIG_KEYS.forEach((k) => { if (src[k] !== undefined) o[k] = JSON.parse(JSON.stringify(src[k])); }); return o; }
 
 /** Apply saved settings; optionally switch checkpoint/VAE when they differ. */
@@ -2530,15 +2621,23 @@ function snapshot(src) { const o = {}; CONFIG_KEYS.forEach((k) => { if (src[k] !
  * Model, size, sampler, steps, CFG, seed and LoRAs keep their current values.
  * @param {string} prompt  positive prompt (LoRA tags already stripped)
  * @param {string} [negative]  negative prompt; left unchanged when undefined
+ * @param {object} [couple]  "Personajes por zona" of that prompt; turned off when missing
  */
-function applyPromptOnly(prompt, negative) {
+function applyPromptOnly(prompt, negative, couple) {
   S.st.prompt = prompt || '';
+  setCouple(couple);
   if (negative !== undefined) S.st.negative = negative;
   syncUI(); persist(); showView('generate');
   toast('Prompt cargado (ajustes sin cambios).', 'ok');
 }
+/** Load the regions of a prompt/config; without them (older configs) the block is turned off, texts kept. */
+function setCouple(couple) {
+  S.st.couple = couple ? JSON.parse(JSON.stringify(couple)) : { ...coupleState(), on: false };
+}
 async function applySettings(cfg, switchModel) {
   const snap = snapshot(cfg);
+  setCouple(snap.couple); delete snap.couple;
+  if (cfg.coupleUnread) toast('La imagen usa zonas libres de Forge Couple: se cargó el prompt completo, sin zonas.');
   if (snap.seed === undefined) snap.seed = -1;
   Object.assign(S.st, snap);
   if (!ASPECTS.some((a) => a.id === S.st.aspect && (a.id === 'custom' || (a.w === S.st.width && a.h === S.st.height)))) {
@@ -2690,6 +2789,8 @@ function infotextZoneLoras(P, suffixes, loras) {
       .split(',').map((x) => x.trim()).filter(Boolean).join(', ');
     found.forEach((m) => {
       let item = loras.find((l) => l.name === m[1]);
+      // Personajes por zona: these prompts repeat the global <lora> tags once per person (coupleAdPrompt).
+      if (item && P.forge_couple) return;
       if (item) item.zoneMode = 'both';
       else { item = { name: m[1], weight: +m[2], zoneMode: 'only' }; loras.push(item); }
       item.zone = zone;
@@ -2707,6 +2808,7 @@ function infotextToSettings(parsed) {
     negative: parsed.negative,
     loras: [...parsed.prompt.matchAll(LORA_RE)].map((m) => ({ name: m[1], weight: +m[2] })),
   };
+  if (P.forge_couple === 'True') { const c = coupleFromInfotext(P, cfg.prompt); if (c) Object.assign(cfg, c); else cfg.coupleUnread = true; }
   const set = (key, v) => { if (v !== undefined && v !== '') cfg[key] = v; };
   set('steps', n('Steps')); set('cfg', n('CFG scale')); set('seed', n('Seed'));
   cfg.clip = n('Clip skip') ?? 1; // A1111 omits Clip skip when it is 1
@@ -3182,7 +3284,7 @@ function bindPngInfo() {
   file.onchange = (e) => { const f = e.target.files[0]; if (f) showPngInfo(f); e.target.value = ''; };
   $('#pi-other').onclick = () => file.click();
   $('#pi-send').onclick = async () => { if (!S.pngInfo?.parsed) return; await applySettings(infotextToSettings(S.pngInfo.parsed), true); showView('generate'); toast('Parámetros enviados a Generar.', 'ok'); };
-  $('#pi-prompt').onclick = () => { if (!S.pngInfo?.parsed) return; const c = infotextToSettings(S.pngInfo.parsed); applyPromptOnly(c.prompt, c.negative); };
+  $('#pi-prompt').onclick = () => { if (!S.pngInfo?.parsed) return; const c = infotextToSettings(S.pngInfo.parsed); applyPromptOnly(c.prompt, c.negative, c.couple); };
   $('#pi-base').onclick = () => { if (S.pngInfo) setBase(S.pngInfo.blob, 'Desde PNG Info'); };
   $('#pi-copy').onclick = () => { if (S.pngInfo?.parsed) copyText(S.pngInfo.parsed.raw, 'Parámetros copiados'); };
 }

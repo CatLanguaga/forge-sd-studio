@@ -54,12 +54,35 @@
 
         <!-- prompt -->
         <div class="block">
-          <div class="block-head"><span class="label">Prompt</span><span class="hint">Ctrl + Enter para generar</span></div>
+          <div class="block-head"><span class="label" id="prompt-label">Prompt</span><span class="hint">Ctrl + Enter para generar</span></div>
           <textarea id="prompt" rows="5" placeholder="Describe la imagen: personaje, ropa, lugar, luz, estilo…"></textarea>
           <details class="neg" id="neg-wrap">
             <summary>Prompt negativo</summary>
             <textarea id="negative" rows="3"></textarea>
           </details>
+        </div>
+
+        <!-- Personajes por zona (Forge Couple, couple.js) -->
+        <div class="block" id="couple-block">
+          <label class="switch-row" id="couple-row">
+            <span class="sw-text"><b>Personajes por zona</b><small id="couple-hint"></small></span>
+            <input type="checkbox" class="switch" id="couple-on">
+          </label>
+          <div id="couple-body" hidden>
+            <p class="tip">Arriba va la <b>escena</b>: calidad, cuántas personas (<i>2girls</i>), acción, lugar y luz. En cada zona, solo ese personaje.</p>
+            <div class="couple-opts">
+              <div class="chips" id="couple-dir"><button type="button" class="chip" data-v="cols">Columnas</button><button type="button" class="chip" data-v="rows">Filas</button></div>
+              <div class="chips" id="couple-n"><button type="button" class="chip" data-n="2">2</button><button type="button" class="chip" data-n="3">3</button><button type="button" class="chip" data-n="4">4</button></div>
+            </div>
+            <div class="couple-preview" id="couple-preview"></div>
+            <div id="couple-regions"></div>
+            <button class="link-btn" id="couple-break" type="button" title="escena BREAK personaje 1 BREAK personaje 2 BREAK lugar">Repartir desde BREAK</button>
+            <div class="field">
+              <div class="field-head"><span>Fuerza de la escena</span><input class="num" type="number"></div>
+              <input type="range" id="couple-bg" min="0.1" max="1" step="0.05" data-def="0.3">
+              <div class="range-ends"><span>Más separación</span><span>Más fondo común</span></div>
+            </div>
+          </div>
         </div>
 
         <!-- base image (img2img) -->
@@ -556,6 +579,7 @@
       <button class="ghost-btn" data-improve="refine" type="button">Refinar detalles</button>
       <button class="ghost-btn" data-improve="fix" type="button" id="lb-fix">Arreglar caras/manos</button>
       <button class="ghost-btn" id="lb-zone" type="button" title="Marca una parte de la imagen y describe qué quieres ahí">Editar zona</button>
+      <button class="ghost-btn" id="lb-addchar" type="button" title="Dibuja a otra persona al lado o al fondo sin tocar el resto">Agregar personaje</button>
       <div class="variation">
         <button class="ghost-btn" data-improve="variation" type="button">Variación</button>
         <label>Cuánto cambiar <output id="var-o">0.45</output><input type="range" id="var-strength" min="0.2" max="0.8" step="0.05" value="0.45"></label>
@@ -580,10 +604,14 @@
 <div class="compare" id="compare" hidden>
   <div class="compare-head">
     <h2>Comparar</h2>
+    <div class="chips"><button class="chip active" data-cmp-mode="grid" type="button">Cuadrícula</button><button class="chip" data-cmp-mode="slider" type="button">Deslizador A/B</button></div>
+    <div class="cmp-ab" id="cmp-ab" hidden><label>A <select id="cmp-a"></select></label><button class="ghost-btn sm" id="cmp-swap" type="button" title="Intercambiar A y B">⇄</button><label>B <select id="cmp-b"></select></label></div>
+    <label class="cmp-ab"><input type="checkbox" id="cmp-diff-on"> Diferencias</label>
     <span class="hint">Rueda = zoom sincronizado · arrastra para mover · doble clic = reset</span>
     <button class="icon-btn" data-close type="button"><span data-icon="x"></span></button>
   </div>
   <div class="compare-grid" id="compare-grid"></div>
+  <div class="cmp-diff" id="cmp-diff" hidden></div>
 </div>
 
 <div class="modal" id="dialog" hidden>
@@ -603,7 +631,8 @@
 <div class="modal zone-modal" id="zone" hidden>
   <div class="modal-box zone-box">
     <div class="modal-head">
-      <h2>Editar zona</h2>
+      <h2 id="zone-title">Editar zona</h2>
+      <div class="chips"><button class="chip active" data-zone-mode="edit" type="button">Editar zona</button><button class="chip" data-zone-mode="add" type="button">Agregar personaje</button></div>
       <div class="zone-tools" role="toolbar">
         <button class="chip active" data-zone-tool="rect" type="button" title="Arrastra un rectángulo (R)">▭ Rectángulo</button>
         <button class="chip" data-zone-tool="brush" type="button" title="Pinta la zona (B)">● Pincel</button>
@@ -622,6 +651,7 @@
         </div>
       </div>
       <div class="zone-side">
+        <div class="zone-fields" id="zone-edit-fields">
         <label class="label" for="zone-prompt">Qué poner en la zona</label>
         <textarea id="zone-prompt" rows="3" placeholder="Solo lo que va en la zona: silver ring on finger · hair ribbon · different face, green eyes · correct leg anatomy"></textarea>
         <p class="tip">Describe solo la zona, no el personaje entero: el prompt completo en un recorte pequeño dibuja una copia del personaje ahí.</p>
@@ -638,13 +668,41 @@
         <p class="tip" id="zone-replace-tip" hidden>Modo reemplazar (desde 0.8): borra lo que había y dibuja algo nuevo. Marca también la mano o lo que lo sostiene, y pide 4 versiones: varía mucho entre intentos.</p>
         <div class="block-head"><span class="label">Contexto alrededor</span><output id="zone-pad-o">48 px</output></div>
         <input type="range" id="zone-pad" min="16" max="160" step="8" value="48">
+        <p class="tip">Texto legible (pantallas, carteles) sale como garabatos: SDXL no escribe bien.</p>
+        </div>
+        <div class="zone-fields" id="zone-add-fields" hidden>
+        <p class="tip">1. ¿Hay sitio? Si no, amplía. 2. Marca dónde va. 3. Describe. Para ponerlo <b>detrás</b> de alguien, borra de la marca la silueta de quien está delante: todo lo marcado se redibuja.</p>
+        <span class="label">Ampliar la imagen</span>
+        <div class="chips">
+          <button class="chip" data-extend="left:0.25" type="button">← 25%</button>
+          <button class="chip" data-extend="left:0.5" type="button">← 50%</button>
+          <button class="chip" data-extend="right:0.25" type="button">25% →</button>
+          <button class="chip" data-extend="right:0.5" type="button">50% →</button>
+          <button class="chip" id="add-unextend" type="button" title="Vuelve al tamaño original y limpia la marca">Original</button>
+        </div>
+        <label class="label" for="add-prompt">Personaje nuevo</label>
+        <textarea id="add-prompt" rows="3" placeholder="adult, blonde hair, high ponytail, green eyes, blue jacket, smile"></textarea>
+        <div class="chips">
+          <button class="chip" data-add-pos="side" type="button">Al lado</button>
+          <button class="chip" data-add-pos="back" type="button">Al fondo</button>
+        </div>
+        <label class="label" for="add-count">Personas en total</label>
+        <input type="text" id="add-count" placeholder="2girls · 1girl, 1boy">
+        <label class="label" for="add-scene">Escena original</label>
+        <textarea id="add-scene" rows="3" placeholder="Lo que ya se ve: masterpiece, best quality, woman with red hair, city street, night"></textarea>
+        <label class="check"><input type="checkbox" id="add-loras-img"> LoRAs de esta imagen <span class="muted">(mismo estilo)</span></label>
+        <label class="check"><input type="checkbox" id="add-loras-gen"> LoRAs activas en Generar <span class="muted">(personaje nuevo)</span></label>
+        <label class="label" for="add-neg">Negativo</label>
+        <textarea id="add-neg" rows="2"></textarea>
+        <div class="block-head"><span class="label">Cuánto redibujar</span><output id="add-denoise-o">0.90</output></div>
+        <input type="range" id="add-denoise" min="0.7" max="1" step="0.05" value="0.9">
+        </div>
         <div class="block-head"><span class="label">Versiones</span></div>
         <div class="chips" id="zone-count">
           <button class="chip active" data-n="1" type="button">1</button>
           <button class="chip" data-n="2" type="button">2</button>
           <button class="chip" data-n="4" type="button">4</button>
         </div>
-        <p class="tip">Texto legible (pantallas, carteles) sale como garabatos: SDXL no escribe bien.</p>
         <button class="primary-btn" id="zone-apply" type="button">Aplicar en la zona</button>
       </div>
     </div>
@@ -654,6 +712,7 @@
 <div class="overlay" id="busy" hidden><div class="spinner"></div><p id="busy-text"></p></div>
 <div class="toasts" id="toasts"></div>
 
+<script src="couple.js"></script>
 <script src="studio.js"></script>
 </body>
 </html>
