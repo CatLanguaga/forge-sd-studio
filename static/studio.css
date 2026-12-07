@@ -599,3 +599,13 @@ input.switch { appearance: none; flex: none; width: 38px; height: 22px; margin: 
 .cmp-diff table { border-collapse: collapse; width: 100%; }
 .cmp-diff th, .cmp-diff td { text-align: left; vertical-align: top; padding: 4px 8px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 .cmp-diff th { color: var(--muted); font-weight: 500; white-space: nowrap; }
+/* Referencia: control type chips (disabled = model not downloaded) */
+#cn-type { margin-bottom: 8px; }
+#cn-type .chip:disabled { opacity: .4; cursor: not-allowed; }
+#cn-sketch-row { margin-bottom: 8px; }
+/* Reference map editor (#cnedit): map canvas with the reference image laid over it to see what is hair/body */
+.pose-map { position: relative; }
+.map-badge { position: absolute; left: 3px; bottom: 3px; font-size: 10px; font-weight: 600; padding: 1px 5px; border-radius: 4px; background: var(--accent); color: #fff; }
+#cnedit-map { cursor: crosshair; touch-action: none; }
+#cnedit-ref-img { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; border-radius: 6px; }
+.cn-swatch { width: 22px; height: 22px; border-radius: 6px; border: 1px solid var(--line); background: rgb(128, 128, 128); }

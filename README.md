@@ -2,7 +2,7 @@
 
 A clean, single-page UI for [Forge Neo](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo), in **English and Spanish**. It is an **extension**: Forge, models and LoRAs are not included.
 
-It covers generation (txt2img, img2img, hires), LoRAs with triggers, categories and favorites, area editing, characters by region, reference pose, a history with filters and a comparer, saved configs, PNG Info and Wan 2.2 video (experimental).
+It covers generation (txt2img, img2img, hires), LoRAs with triggers, categories and favorites, area editing, characters by region, ControlNet reference (pose, depth, lines, edges) with a map editor, a history with filters and a comparer, saved configs, PNG Info and Wan 2.2 video (experimental).
 
 ## Install
 
@@ -14,7 +14,7 @@ git clone https://github.com/CatLanguaga/forge-sd-studio extensions/sd-studio
 
 1. In `webui-user.bat`, add `--api --port 7861` to `COMMANDLINE_ARGS`. If you use another port, change `PORT` in `studio.bat`.
 2. Optional: `extensions\sd-studio\instalar_extensiones.bat` (installs ADetailer and Forge Couple).
-3. Optional: `extensions\sd-studio\descargar_pose.bat` (downloads the pose models, ~6.2 GB).
+3. Optional: `extensions\sd-studio\descargar_pose.bat` (downloads the pose/IP-Adapter models, ~6.2 GB, plus the NoobAI ControlNets for depth, lines, edges and tile, ~2.5 GB each).
 4. Start with `extensions\sd-studio\studio.bat`, or as usual, and open `http://127.0.0.1:7861/studio/`.
 
 > [!WARNING]
@@ -43,7 +43,7 @@ Studio detects what the server has and disables what is missing.
 | Generate, LoRAs, triggers, hires | Forge Neo | — |
 | Face fix, LoRAs by area | [ADetailer](https://github.com/Bing-su/adetailer) + `patches/adetailer-neo.patch` | Disabled. Without the patch, ADetailer fails on Neo |
 | Characters by region, Add character | [sd-forge-couple](https://github.com/Haoming02/sd-forge-couple) | Disabled |
-| Reference pose | ControlNet (built into Neo) + the models from `descargar_pose.bat` | Disabled |
+| Reference (pose, depth, lines, edges), Refine with tile | ControlNet (built into Neo) + the models from `descargar_pose.bat` | Each type is disabled if its model is missing |
 | Keep character (experimental) | IP-Adapter (built in) + models; with low VRAM, also `patches/neo-opcional.patch` | With low VRAM it may be skipped silently |
 | Refresh ControlNet models without restarting | `patches/neo-opcional.patch` | Restart needed |
 | SFW / Sketchy / NSFW rating and blur | Nothing: uses `lib/nsfw_router.py` and the `*_terms.txt` files in this folder | — |

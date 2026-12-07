@@ -233,7 +233,8 @@ const DEFAULTS = {
   subseed: -1, subseedStrength: 0, loras: [], vae: 'Automatic',
   couple: null, // Personajes por zona (couple.js coupleDefault); null and not an object: DEFAULTS is copied shallowly
   baseDenoise: 0.45, baseMode: 'edit', baseSize: 'image', baseFit: 1,
-  poseWeight: 0.9, ipaOn: true, ipaWeight: 0.7, // Pose de referencia (ControlNet OpenPose / IP-Adapter)
+  poseWeight: 0.9, ipaOn: true, ipaWeight: 0.7, // Referencia (ControlNet unit strength / IP-Adapter)
+  cnType: 'pose', cnSketch: false, // Referencia: CN_TYPES key; lineart only: the image is the user's own sketch
   ...VID_DEFAULTS(),
 };
 /**
@@ -266,7 +267,7 @@ const S = {
   previews: null, // {checkpoint:Set, lora:Set} of names with a cover; null = unknown -> always try
   base: null, // { dataURL, blob, w, h, src, info } - session only (too heavy for localStorage)
   pose: null, // pose reference: { dataURL, blob, w, h, src, url, map } - session only; map = detected skeleton
-  hasCN: false, cnPose: '', cnIPA: '', // ControlNet extension present + OpenPose / IP-Adapter model names
+  hasCN: false, cn: {}, // ControlNet extension present + model name per kind (pose, depth, lineart, canny, tile, ipa); loadControlNet
   pngInfo: null,
   allModels: [], allLoras: [], // unfiltered server lists (models/loras above hide the video ones)
   compat: null, // /studio/api/compat: { checkpoints: {title: {arch, family}}, loras: {name: {arch, family}} }; null = unknown
@@ -1316,18 +1317,47 @@ function baseSize(st) {
   return [r8(S.base.w * k), r8(S.base.h * k)];
 }
 /**
- * How the "Pose de referencia" block changes the job.
- * - 'none'   : no pose image (or no OpenPose model) -> plain txt2img / img2img as before.
- * - 'txt2img': pose only -> txt2img + OpenPose unit; character comes from prompt/LoRAs.
- * - 'char'   : base + pose + "Mantener personaje" -> txt2img + OpenPose(pose) + IP-Adapter(base):
- *              draws the base's character from scratch in the new pose (img2img would keep the old layout).
- * - 'img2img': base + pose without IP-Adapter -> img2img of the base guided by OpenPose.
+ * Control types of the "Referencia" block. Each one = preprocessor (module) + model kind (S.cn key).
+ * weight / end: defaults for the strength slider and guidance_end (stop guiding at that fraction of
+ * the steps, so the checkpoint can fix details on its own). Tuned in API test rounds (docs/guia_prompts_imagenes.md).
+ * sketch: module used when "Es mi boceto" is on (black lines on white -> invert, no line extraction).
+ */
+// Round 2026-12-06 (6 two-character references): OpenPose only reads one body (skeleton breaks when bodies overlap);
+// depth 0.6-0.8 copies composition and interaction but not clothes/colors (0.4 loses couple poses); lineart 0.5 is
+// faithful without tracing clothes/text (0.7+ copies outfits and speech bubbles); canny traces almost everything.
+const CN_TYPES = {
+  pose: { module: 'dw_openpose_full', weight: 0.9, end: 1, label: 'Pose', what: 'esta pose',
+    tip: 'Un solo personaje con el cuerpo visible. Con dos cuerpos juntos el esqueleto se rompe: usa Profundidad.' },
+  depth: { module: 'depth_anything_v2', weight: 0.6, end: 0.9, label: 'Profundidad', what: 'el volumen y encuadre de esta imagen',
+    tip: 'Parejas, interacción, escorzos, encuadre exacto. Copia siluetas (cuernos, cola, pelo largo) pero no ropa ni colores.' },
+  lineart: { module: 'lineart_anime', sketch: 'invert (from white bg & black line)', weight: 0.5, end: 0.9, label: 'Líneas', what: 'las líneas de esta imagen',
+    tip: 'Bocetos o line art. Más fiel que Profundidad; desde 0.7 copia también la ropa y los globos de texto.' },
+  canny: { module: 'canny', weight: 0.6, end: 0.9, label: 'Bordes', what: 'los bordes de esta imagen',
+    tip: 'Calco casi total (ropa, accesorios, texto). Para fondos u objetos, o para recolorear una imagen.' },
+};
+/**
+ * Tile unit for "Refinar": lets the pass use more denoise without moving faces or composition.
+ * Round 2026-12-06: at 0.55 faces/composition stay identical to the source and lines/hair get slightly
+ * cleaner than the plain 0.3 pass; the gain is modest and costs ~+25 % time (97 s -> 122 s at 1440x1920).
+ */
+const CN_TILE = { module: 'tile_resample', weight: 0.6, denoise: 0.55 };
+/** Current control type key (older saved settings have none). */
+function cnType(st = S.st) { return CN_TYPES[st.cnType] ? st.cnType : 'pose'; }
+/** Preprocessor for the current type (lineart + own sketch -> invert). */
+function cnModule(st = S.st) { const t = CN_TYPES[cnType(st)]; return st.cnSketch && t.sketch ? t.sketch : t.module; }
+/**
+ * How the "Referencia" block changes the job.
+ * - 'none'   : no reference image (or no model for the chosen type) -> plain txt2img / img2img as before.
+ * - 'txt2img': reference only -> txt2img + one ControlNet unit; character comes from prompt/LoRAs.
+ * - 'char'   : base + reference + "Mantener personaje" -> txt2img + ControlNet(reference) + IP-Adapter(base):
+ *              draws the base's character from scratch in the new layout (img2img would keep the old one).
+ * - 'img2img': base + reference without IP-Adapter -> img2img of the base guided by the ControlNet unit.
  * @returns {'none'|'txt2img'|'char'|'img2img'}
  */
 function poseRoute(st = S.st) {
-  if (!S.pose || !S.cnPose) return 'none';
+  if (!S.pose || !S.cn[cnType(st)]) return 'none';
   if (!S.base) return 'txt2img';
-  return st.ipaOn && S.cnIPA ? 'char' : 'img2img';
+  return st.ipaOn && S.cn.ipa ? 'char' : 'img2img';
 }
 /** True when the job goes to /img2img (base image set and not replaced by the IP-Adapter route). */
 function usesImg2img(st = S.st) { return !!S.base && poseRoute(st) !== 'char'; }
@@ -1345,13 +1375,17 @@ function poseSize() {
  */
 function cnUnits(st, route) {
   if (route === 'none') return [];
-  // save_detected_map:false keeps the skeleton out of the response images (collectTxt2img counts on that).
+  // save_detected_map:false keeps the control map out of the response images (collectTxt2img counts on that).
+  const type = cnType(st);
+  // Map edited in "Editar mapa": it already is the control map, so the preprocessor is skipped (module 'None').
+  const edited = S.pose.maps?.[cnModule(st)]?.edited;
   const units = [{
-    enabled: true, module: 'dw_openpose_full', model: S.cnPose, image: S.pose.dataURL, weight: st.poseWeight,
+    enabled: true, module: edited ? 'None' : cnModule(st), model: S.cn[type], image: edited || S.pose.dataURL, weight: st.poseWeight,
+    guidance_start: 0, guidance_end: CN_TYPES[type].end,
     resize_mode: 'Crop and Resize', pixel_perfect: true, control_mode: 'Balanced', save_detected_map: false,
   }];
   if (route === 'char') units.push({
-    enabled: true, module: 'CLIP-ViT-H (IPAdapter)', model: S.cnIPA, image: S.base.dataURL, weight: st.ipaWeight,
+    enabled: true, module: 'CLIP-ViT-H (IPAdapter)', model: S.cn.ipa, image: S.base.dataURL, weight: st.ipaWeight,
     resize_mode: 'Crop and Resize', control_mode: 'Balanced', save_detected_map: false,
   });
   return units;
@@ -1383,7 +1417,7 @@ function txt2imgPayload(st, route = 'none') {
 function generate() {
   if (!S.apiOk) { toast('Sin conexión con la API de reForge.', 'err'); return; }
   if (!S.st.prompt.trim() && !S.base && !S.pose) { toast('Escribe un prompt primero.', 'err'); $('#prompt').focus(); return; }
-  if (S.pose && !S.cnPose) { toast('Falta el modelo OpenPose de ControlNet: ejecuta descargar_pose.bat y reinicia.', 'err'); return; }
+  if (S.pose && !S.cn[cnType()]) { toast(`Falta el modelo ControlNet de "${CN_TYPES[cnType()].label}": ejecuta descargar_pose.bat y reinicia.`, 'err'); return; }
   const st = JSON.parse(JSON.stringify(S.st));
   // Validate the ADetailer units now (too many zones) instead of failing inside the queue.
   if (S.hasAD && (st.adetailer || hasZoneLoras(st))) { try { adArgs(false, st); } catch (err) { toast(err.message, 'err'); return; } }
@@ -1642,8 +1676,13 @@ async function improve(r, mode) {
   } else if (mode === 'refine') {
     const k = Math.min(1.5, 2048 / Math.max(r.w, r.h));
     const w = r8(r.w * Math.max(1, k)), h = r8(r.h * Math.max(1, k));
-    job = { kind: 'refine', title: `Refinar ${r.w}×${r.h} → ${w}×${h}`, count: 1, ar: w / h, st: { ...st, width: w, height: h }, parent: r.id,
-      exec: () => api('/sdapi/v1/img2img', { ...base, ...regions, width: w, height: h, steps: 24, denoising_strength: 0.3, seed: r.seed ?? -1,
+    // With the Tile ControlNet model the pass is anchored to the source, so it can take more denoise
+    // (more new detail) without moving faces or composition. Without it: the old plain 0.3 pass.
+    const tile = S.cn.tile ? { enabled: true, module: CN_TILE.module, model: S.cn.tile, image: src, weight: CN_TILE.weight,
+      resize_mode: 'Crop and Resize', pixel_perfect: true, control_mode: 'Balanced', save_detected_map: false } : null;
+    const scripts = { ...(regions.alwayson_scripts || {}), ...(tile ? { ControlNet: { args: [tile] } } : {}) };
+    job = { kind: 'refine', title: `Refinar ${r.w}×${r.h} → ${w}×${h}${tile ? ' (tile)' : ''}`, count: 1, ar: w / h, st: { ...st, width: w, height: h }, parent: r.id,
+      exec: () => api('/sdapi/v1/img2img', { ...base, alwayson_scripts: scripts, width: w, height: h, steps: 24, denoising_strength: tile ? CN_TILE.denoise : 0.3, seed: r.seed ?? -1,
         override_settings: { ...base.override_settings, upscaler_for_img2img: S.ultra } }) };
   } else if (mode === 'fix') {
     job = { kind: 'fix', title: 'Arreglar caras y manos', count: 1, ar: r.w / r.h, st, parent: r.id,
@@ -3176,78 +3215,107 @@ function bindBase() {
   $$('#base-fit .chip').forEach((c) => c.onclick = () => { S.st.baseFit = +c.dataset.v; syncUI(); persist(); });
 }
 
-/* ======================================================================= pose reference (ControlNet) */
+/* ======================================================================= reference (ControlNet) */
 /**
- * Detect the built-in ControlNet extension and pick the models Studio uses.
- * OpenPose model: first name containing "openpose"; IP-Adapter: first containing "ip-adapter"
- * and "sdxl" (SD1.5 adapters break on SDXL checkpoints). Missing ones leave '' (block shows why).
+ * Detect the built-in ControlNet extension and pick the models Studio uses: first name in
+ * /controlnet/model_list matching each kind (pose = "openpose", depth, lineart, canny, tile) and, for
+ * the IP-Adapter, one containing "ip-adapter" and "sdxl" (SD1.5 adapters break on SDXL checkpoints).
+ * Missing kinds stay '' (their chip is disabled and the block says why).
  * @param {object} scripts  /sdapi/v1/scripts response ({txt2img: [...], img2img: [...]})
  */
 async function loadControlNet(scripts) {
   S.hasCN = [...(scripts.txt2img || [])].some((n) => /^controlnet$/i.test(n));
-  S.cnPose = ''; S.cnIPA = '';
+  S.cn = {};
   if (!S.hasCN) return;
   // update=true: rescan the folders, so "Refrescar" picks up models downloaded while running
   const list = (await api('/controlnet/model_list?update=true').catch(() => ({}))).model_list || [];
-  S.cnPose = list.find((m) => /openpose/i.test(m)) || '';
-  S.cnIPA = list.find((m) => /ip-?adapter/i.test(m) && /sdxl/i.test(m)) || '';
+  const pick = (re) => list.find((m) => re.test(m)) || '';
+  S.cn = {
+    pose: pick(/openpose/i), depth: pick(/depth/i), lineart: pick(/lineart/i), canny: pick(/canny/i), tile: pick(/tile/i),
+    ipa: list.find((m) => /ip-?adapter/i.test(m) && /sdxl/i.test(m)) || '',
+  };
 }
 async function setPose(blob, src) {
   const [dataURL, size] = await Promise.all([blobToDataURL(blob), imgSize(blob)]);
   if (!size.w) { toast('No se pudo leer la imagen.', 'err'); return; }
   if (S.pose?.url) URL.revokeObjectURL(S.pose.url);
-  S.pose = { blob, dataURL, w: size.w, h: size.h, src, url: URL.createObjectURL(blob), map: null, mapErr: '' };
+  // maps: control map preview per preprocessor (cache, so switching type back and forth is instant)
+  S.pose = { blob, dataURL, w: size.w, h: size.h, src, url: URL.createObjectURL(blob), maps: {} };
   closeLightbox(); $('#picker').hidden = true;
   showView('generate'); syncUI(); setStatus();
   $('#pose-block').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  detectPose(S.pose);
+  detectControl(S.pose);
 }
 /**
- * Preview of the skeleton DWPose extracts (same preprocessor the job uses), so the user sees
- * whether a pose was found before generating. The first call downloads the DWPose ONNX models.
+ * Preview of the control map the job will use (skeleton, depth, lines or edges; same preprocessor),
+ * so the user sees what ControlNet gets before generating. The first DWPose call downloads its ONNX models.
+ * Result goes to pose.maps[module] = { map, err }.
  * @param {object} pose  S.pose entry; ignored if replaced meanwhile
+ * @param {string} [module]  preprocessor; default: the current type's (cnModule)
  */
-async function detectPose(pose) {
+async function detectControl(pose, module = cnModule()) {
+  if (pose.maps[module]) { if (S.pose === pose) renderPose(); return; }
+  const m = pose.maps[module] = { map: null, err: '' };
+  if (S.pose === pose) renderPose();
   try {
-    const r = await api('/controlnet/detect', { controlnet_module: 'dw_openpose_full', controlnet_input_images: [pose.dataURL], controlnet_processor_res: 512 });
-    pose.map = r.images?.[0] ? toDataURL(r.images[0]) : null;
-    const people = r.poses?.[0]?.people?.length ?? null;
-    if (people === 0) pose.mapErr = 'no se detectó a nadie';
-  } catch (e) { pose.mapErr = 'no se pudo detectar'; }
+    const r = await api('/controlnet/detect', { controlnet_module: module, controlnet_input_images: [pose.dataURL], controlnet_processor_res: 512 });
+    m.map = r.images?.[0] ? toDataURL(r.images[0]) : null;
+    if (!m.map) m.err = 'no se pudo detectar';
+    // Only pose preprocessors report people; 0 = the skeleton is empty.
+    if (r.poses?.[0]?.people?.length === 0) m.err = 'no se detectó a nadie';
+  } catch (e) { m.err = 'no se pudo detectar'; }
   if (S.pose === pose) renderPose();
 }
 function clearPose() { if (S.pose?.url) URL.revokeObjectURL(S.pose.url); S.pose = null; syncUI(); setStatus(); }
 function renderPose() {
-  const p = S.pose, st = S.st, ok = S.hasCN && !!S.cnPose;
+  const p = S.pose, st = S.st, type = cnType(st), t = CN_TYPES[type];
+  const any = Object.keys(CN_TYPES).some((k) => S.cn[k]), ok = S.hasCN && !!S.cn[type];
   const miss = $('#pose-missing');
   miss.hidden = ok || !S.apiOk;
-  miss.textContent = !S.hasCN ? 'ControlNet no está activo en el servidor.' : 'Falta el modelo OpenPose: ejecuta descargar_pose.bat y reinicia el servidor.';
-  $('#pose-block').classList.toggle('disabled', !ok && S.apiOk);
+  miss.textContent = !S.hasCN ? 'ControlNet no está activo en el servidor.' : `Falta el modelo de "${t.label}": ejecuta descargar_pose.bat y reinicia el servidor.`;
+  $('#pose-block').classList.toggle('disabled', !(S.hasCN && any) && S.apiOk);
+  $$('#cn-type .chip').forEach((c) => {
+    c.classList.toggle('active', c.dataset.v === type);
+    c.disabled = !S.cn[c.dataset.v];
+    c.title = S.cn[c.dataset.v] ? CN_TYPES[c.dataset.v].tip : 'falta el modelo (descargar_pose.bat)';
+  });
+  $('#cn-sketch-row').hidden = !t.sketch;
+  $('#cn-sketch').checked = !!st.cnSketch;
   $('#pose-drop').hidden = !!p; $('#pose-pick').hidden = !!p; $('#pose-set').hidden = !p;
   if (!p) return;
   if ($('#pose-img').getAttribute('src') !== p.url) $('#pose-img').src = p.url;
-  const mi = $('#pose-map-img');
-  mi.hidden = !p.map; if (p.map && mi.getAttribute('src') !== p.map) mi.src = p.map;
-  $('#pose-map-msg').hidden = !!p.map; $('#pose-map-msg').textContent = p.mapErr || 'detectando pose…';
-  if (p.map && p.mapErr) { mi.hidden = true; $('#pose-map-msg').hidden = false; }
+  const m = p.maps[cnModule(st)] || { map: null, err: '' };
+  const mi = $('#pose-map-img'), showMap = !!m.map && !m.err, shown = m.edited || m.map;
+  mi.hidden = !showMap; if (showMap && mi.getAttribute('src') !== shown) mi.src = shown;
+  $('#pose-map-badge').hidden = !(showMap && m.edited);
+  $('#pose-edit-map').hidden = !showMap;
+  $('#pose-map-reset').hidden = !(showMap && m.edited);
+  $('#pose-map-msg').hidden = showMap; $('#pose-map-msg').textContent = m.err || 'detectando…';
   $('#pose-dims').textContent = `${p.w} × ${p.h}`;
   $('#pose-src').textContent = p.src;
   // IP-Adapter only makes sense with a base image (it is the character source).
   $('#ipa-wrap').hidden = !S.base;
-  const ipa = $('#ipa-on'); ipa.checked = st.ipaOn && !!S.cnIPA; ipa.disabled = !S.cnIPA;
-  $('#ipa-row').classList.toggle('disabled', !S.cnIPA);
-  $('#ipa-hint').textContent = S.cnIPA ? 'IP-Adapter: genera de cero con el personaje de la base en esta pose' : 'falta modelo IP-Adapter SDXL (descargar_pose.bat)';
+  const ipa = $('#ipa-on'); ipa.checked = st.ipaOn && !!S.cn.ipa; ipa.disabled = !S.cn.ipa;
+  $('#ipa-row').classList.toggle('disabled', !S.cn.ipa);
+  $('#ipa-hint').textContent = S.cn.ipa ? 'IP-Adapter: genera de cero con el personaje de la base en esta pose' : 'falta modelo IP-Adapter SDXL (descargar_pose.bat)';
   $('#ipa-fields').hidden = !ipa.checked;
   const route = poseRoute(st);
   $('#pose-route').textContent = {
-    txt2img: 'Genera desde cero con tu prompt, copiando esta pose.',
-    char: 'Genera desde cero: personaje de la imagen base + esta pose. Describe al personaje en el prompt para ayudar.',
-    img2img: 'Transforma la imagen base guiada por esta pose. Usa "Cambiar pose" o sube "Cuánto cambiar" para que la pose cambie.',
+    txt2img: `Genera desde cero con tu prompt, copiando ${t.what}.`,
+    char: `Genera desde cero: personaje de la imagen base + ${t.what}. Describe al personaje en el prompt para ayudar.`,
+    img2img: `Transforma la imagen base guiada por ${t.what}. Usa "Cambiar pose" o sube "Cuánto cambiar" para que cambie más.`,
     none: '',
   }[route];
 }
 function bindPose() {
   const drop = $('#pose-drop'), file = $('#pose-file');
+  // Type chips: switching resets the strength slider to that type's default and refreshes the map preview.
+  $$('#cn-type .chip').forEach((c) => c.onclick = () => {
+    if (c.disabled || c.dataset.v === cnType()) return;
+    S.st.cnType = c.dataset.v; S.st.poseWeight = CN_TYPES[c.dataset.v].weight;
+    syncUI(); persist(); if (S.pose) detectControl(S.pose);
+  });
+  $('#cn-sketch').onchange = (e) => { S.st.cnSketch = e.target.checked; syncUI(); persist(); if (S.pose) detectControl(S.pose); };
   drop.onclick = () => file.click();
   drop.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); file.click(); } };
   file.onchange = (e) => { const f = e.target.files[0]; if (f) setPose(f, 'Subida: ' + f.name); e.target.value = ''; };
@@ -3256,7 +3324,138 @@ function bindPose() {
   $('#pose-pick').onclick = () => openPicker('history', (b) => setPose(b, 'De mis creaciones'));
   $('#pose-change').onclick = () => file.click();
   $('#pose-clear').onclick = clearPose;
+  $('#pose-edit-map').onclick = openMapEditor;
+  $('#pose-map-reset').onclick = restoreMap;
   $('#ipa-on').onchange = (e) => { S.st.ipaOn = e.target.checked; syncUI(); persist(); };
+  bindMapEditor();
+}
+
+/* ---------------------------------------------------------------- reference map editor */
+/**
+ * "Editar mapa": paint over the control map of the current type to drop parts of the silhouette that
+ * the model would otherwise copy (depth copies horns, tails, long hair; lines/edges copy clothes and text).
+ * Black is background on every map Studio uses; "Tono" paints a picked gray to patch holes left over the
+ * body. The result is kept per preprocessor in S.pose.maps[module].edited and cnUnits() sends it with
+ * module 'None', so ControlNet uses it as-is instead of running the preprocessor on the reference.
+ */
+const CNED = {
+  pose: null,      // S.pose entry being edited (ignored on apply if the reference changed)
+  module: '',      // preprocessor whose map is edited
+  tool: 'erase',   // 'erase' | 'tone'
+  gray: 128,       // "Tono" value 0-255
+  undo: [],        // ImageData snapshots (max CNED_UNDO)
+  drag: null,      // last pointer point while painting
+  changed: false,  // canvas differs from the detected map
+};
+const CNED_UNDO = 30;
+
+/** Loads an image URL. @returns {Promise<HTMLImageElement|null>} */
+function loadImg(src) {
+  return new Promise((res) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => res(null); i.src = src; });
+}
+/** Draws `src` on the editor canvas at its natural size. @returns {Promise<boolean>} */
+async function mapEditorDraw(src) {
+  const img = await loadImg(src);
+  if (!img) { toast('No se pudo abrir el mapa.', 'err'); return false; }
+  const c = $('#cnedit-map');
+  c.width = img.naturalWidth; c.height = img.naturalHeight;
+  c.getContext('2d', { willReadFrequently: true }).drawImage(img, 0, 0);
+  return true;
+}
+/** Opens the editor on the current type's map (the edited one, if any). */
+async function openMapEditor() {
+  const p = S.pose, module = cnModule(), m = p?.maps[module];
+  if (!m?.map) return;
+  Object.assign(CNED, { pose: p, module, undo: [], drag: null, changed: !!m.edited });
+  if (!(await mapEditorDraw(m.edited || m.map))) return;
+  $('#cnedit-ref-img').src = p.url;
+  $('#cnedit-depth-tip').hidden = cnType() !== 'depth';
+  $('#cnedit').hidden = false;
+  fitMapEditor();
+}
+/** Scales the canvas (CSS size only) to fit the stage; painting stays in map pixels. */
+function fitMapEditor() {
+  if ($('#cnedit').hidden) return;
+  const stage = $('#cnedit-stage'), c = $('#cnedit-map'), pad = 32;
+  const k = Math.min((stage.clientWidth - pad) / c.width, (stage.clientHeight - pad) / c.height);
+  const wrap = $('#cnedit-wrap');
+  wrap.style.width = Math.max(1, Math.floor(c.width * k)) + 'px';
+  wrap.style.height = Math.max(1, Math.floor(c.height * k)) + 'px';
+  c.style.width = '100%'; c.style.height = '100%';
+}
+/** Pointer position in map pixels. */
+function mapEditorPoint(e) {
+  const c = $('#cnedit-map'), b = c.getBoundingClientRect();
+  return { x: (e.clientX - b.left) * (c.width / b.width), y: (e.clientY - b.top) * (c.height / b.height) };
+}
+function mapEditorPushUndo() {
+  const c = $('#cnedit-map');
+  CNED.undo.push({ data: c.getContext('2d').getImageData(0, 0, c.width, c.height), changed: CNED.changed });
+  if (CNED.undo.length > CNED_UNDO) CNED.undo.shift();
+}
+function mapEditorStroke(ctx, a, b) {
+  const c = ctx.canvas, g = CNED.gray;
+  ctx.strokeStyle = CNED.tool === 'erase' ? '#000' : `rgb(${g},${g},${g})`;
+  // Slider is in screen pixels so the brush feels the same at any zoom.
+  ctx.lineWidth = +$('#cnedit-size').value * (c.width / c.getBoundingClientRect().width);
+  ctx.lineCap = ctx.lineJoin = 'round';
+  ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  CNED.changed = true;
+}
+function mapEditorSetGray(g) { CNED.gray = g; $('#cnedit-swatch').style.background = `rgb(${g},${g},${g})`; }
+/** Stores the edited map (or drops it if the canvas is back to the detected one) and closes. */
+function applyMapEdit() {
+  const m = CNED.pose?.maps[CNED.module];
+  if (m) m.edited = CNED.changed ? $('#cnedit-map').toDataURL('image/png') : null;
+  $('#cnedit').hidden = true;
+  if (S.pose === CNED.pose) renderPose();
+}
+/** Pose block "Restaurar mapa": back to the detected map (the preprocessor runs again at generation). */
+function restoreMap() {
+  const m = S.pose?.maps[cnModule()];
+  if (m) { m.edited = null; renderPose(); }
+}
+function bindMapEditor() {
+  const c = $('#cnedit-map'), ctx = c.getContext('2d', { willReadFrequently: true });
+  const setTool = (t) => { CNED.tool = t; $$('[data-cn-tool]').forEach((b) => b.classList.toggle('active', b.dataset.cnTool === t)); };
+  $$('[data-cn-tool]').forEach((b) => b.onclick = () => setTool(b.dataset.cnTool));
+  c.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    const p = mapEditorPoint(e);
+    if (e.altKey) { // eyedropper: take the map's gray under the pointer for "Tono"
+      mapEditorSetGray(ctx.getImageData(Math.floor(p.x), Math.floor(p.y), 1, 1).data[0]);
+      setTool('tone'); return;
+    }
+    c.setPointerCapture(e.pointerId);
+    mapEditorPushUndo();
+    CNED.drag = p; mapEditorStroke(ctx, p, p);
+  });
+  c.addEventListener('pointermove', (e) => {
+    if (!CNED.drag) return;
+    const p = mapEditorPoint(e); mapEditorStroke(ctx, CNED.drag, p); CNED.drag = p;
+  });
+  const end = () => { CNED.drag = null; };
+  c.addEventListener('pointerup', end); c.addEventListener('pointercancel', end);
+  $('#cnedit-undo').onclick = () => { const s = CNED.undo.pop(); if (s) { ctx.putImageData(s.data, 0, 0); CNED.changed = s.changed; } };
+  $('#cnedit-reset').onclick = async () => {
+    const m = CNED.pose?.maps[CNED.module]; if (!m) return;
+    mapEditorPushUndo();
+    if (await mapEditorDraw(m.map)) CNED.changed = false;
+  };
+  $('#cnedit-size').oninput = (e) => { $('#cnedit-size-o').textContent = e.target.value; };
+  const setRef = (v) => { $('#cnedit-ref-o').textContent = v + '%'; $('#cnedit-ref-img').style.opacity = v / 100; };
+  $('#cnedit-ref').oninput = (e) => setRef(e.target.value);
+  setRef($('#cnedit-ref').value); mapEditorSetGray(CNED.gray);
+  $('#cnedit-apply').onclick = applyMapEdit;
+  window.addEventListener('resize', fitMapEditor);
+  document.addEventListener('keydown', (e) => {
+    if ($('#cnedit').hidden) return;
+    if (e.key === 'Escape') { e.stopImmediatePropagation(); $('#cnedit').hidden = true; return; }
+    if (e.target.matches('input, textarea')) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); $('#cnedit-undo').click(); return; }
+    const t = { b: 'erase', t: 'tone' }[e.key.toLowerCase()];
+    if (t) setTool(t);
+  }, true); // capture: before the global Escape handler
 }
 function renderSeedLast() {
   const b = $('#seed-last'); const sd = S.lastRecord?.seed;

@@ -113,7 +113,7 @@
               <button type="button" data-mode="edit" data-d="0.45"><b>Editar</b><small>ropa, colores, detalles</small></button>
               <button type="button" data-mode="pose" data-d="0.7"><b>Cambiar pose</b><small>más libertad</small></button>
             </div>
-            <p class="tip" id="base-tip" hidden>Describe la nueva pose en el prompt (ej. <i>sitting, crossed legs, looking back</i>). Si cambia demasiado al personaje, baja "Cuánto cambiar". Para una pose exacta usa <b>Pose de referencia</b> (abajo).</p>
+            <p class="tip" id="base-tip" hidden>Describe la nueva pose en el prompt (ej. <i>sitting, crossed legs, looking back</i>). Si cambia demasiado al personaje, baja "Cuánto cambiar". Para una pose exacta usa <b>Referencia</b> (abajo).</p>
             <div class="field">
               <div class="field-head"><span>Cuánto cambiar</span><input class="num" type="number"></div>
               <input type="range" id="base-denoise" min="0.05" max="1" step="0.05" data-def="0.45">
@@ -136,32 +136,44 @@
           </div>
         </div>
 
-        <!-- pose reference (ControlNet OpenPose [+ IP-Adapter to keep the base image's character]) -->
+        <!-- reference (one ControlNet unit: pose / depth / lineart / canny [+ IP-Adapter to keep the base image's character]) -->
         <div class="block" id="pose-block">
-          <div class="block-head"><span class="label">Pose de referencia</span><span class="hint">opcional · ControlNet</span></div>
+          <div class="block-head"><span class="label">Referencia</span><span class="hint">opcional · ControlNet</span></div>
+          <div class="chips" id="cn-type">
+            <button type="button" class="chip" data-v="pose" title="">Pose</button>
+            <button type="button" class="chip" data-v="depth" title="">Profundidad</button>
+            <button type="button" class="chip" data-v="lineart" title="">Líneas</button>
+            <button type="button" class="chip" data-v="canny" title="">Bordes</button>
+          </div>
+          <label class="switch-row" id="cn-sketch-row" hidden>
+            <span class="sw-text"><b>Es mi boceto</b><small>línea negra sobre fondo blanco: se usa tal cual, sin extraer líneas</small></span>
+            <input type="checkbox" class="switch" id="cn-sketch">
+          </label>
           <p class="tip" id="pose-missing" hidden></p>
           <div id="pose-body">
             <div class="dropzone" id="pose-drop" tabindex="0" role="button">
               <span class="dz-icon" data-icon="upload"></span>
-              <div><b>Imagen con la pose que quieres</b><small>se copia la postura (esqueleto), no el personaje</small></div>
+              <div><b>Imagen de referencia</b><small>se copia la pose, el volumen o las líneas (según el tipo), no el personaje</small></div>
               <input type="file" id="pose-file" accept="image/*" hidden>
             </div>
             <button class="link-btn base-pick" id="pose-pick" type="button">o elegir de mis creaciones</button>
             <div class="base-set" id="pose-set" hidden>
               <div class="base-top">
                 <img id="pose-img" alt="">
-                <div class="pose-map" id="pose-map"><span id="pose-map-msg">detectando pose…</span><img id="pose-map-img" alt="" hidden></div>
+                <div class="pose-map" id="pose-map"><span id="pose-map-msg">detectando…</span><img id="pose-map-img" alt="" hidden><b class="map-badge" id="pose-map-badge" hidden>editado</b></div>
                 <div class="base-info">
                   <b id="pose-dims"></b>
                   <small id="pose-src"></small>
                   <div class="base-btns">
+                    <button class="ghost-btn sm" id="pose-edit-map" type="button" title="Borra del mapa lo que no quieras copiar (cuernos, cola, pelo…)" hidden>Editar mapa</button>
+                    <button class="ghost-btn sm" id="pose-map-reset" type="button" title="Vuelve al mapa detectado" hidden>Restaurar mapa</button>
                     <button class="ghost-btn sm" id="pose-change" type="button">Cambiar</button>
                     <button class="ghost-btn sm danger" id="pose-clear" type="button">Quitar</button>
                   </div>
                 </div>
               </div>
               <div class="field">
-                <div class="field-head"><span>Fuerza de la pose</span><input class="num" type="number"></div>
+                <div class="field-head"><span>Fuerza de la referencia</span><input class="num" type="number"></div>
                 <input type="range" id="pose-weight" min="0.3" max="1.3" step="0.05" data-def="0.9">
                 <div class="range-ends"><span>Orientativa</span><span>Exacta</span></div>
               </div>
@@ -705,6 +717,40 @@
           <button class="chip" data-n="4" type="button">4</button>
         </div>
         <button class="primary-btn" id="zone-apply" type="button">Aplicar en la zona</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Reference map editor: paint over the ControlNet map (depth, lines, edges or skeleton) to drop parts of the
+     silhouette; the edited map is sent as-is (module "None"). See openMapEditor() in studio.js. -->
+<div class="modal zone-modal" id="cnedit" hidden>
+  <div class="modal-box zone-box">
+    <div class="modal-head">
+      <h2>Editar mapa</h2>
+      <div class="zone-tools" role="toolbar">
+        <button class="chip active" data-cn-tool="erase" type="button" title="Pinta fondo negro (B)">◌ Borrar</button>
+        <button class="chip" data-cn-tool="tone" type="button" title="Pinta el gris elegido (T). Alt+clic en el mapa toma el gris">● Tono</button>
+        <span class="cn-swatch" id="cnedit-swatch" title="Gris de Tono: Alt+clic en el mapa para tomarlo"></span>
+        <label class="zone-size">Pincel <output id="cnedit-size-o">32</output><input type="range" id="cnedit-size" min="4" max="160" step="2" value="32"></label>
+        <label class="zone-size">Ver referencia <output id="cnedit-ref-o">30%</output><input type="range" id="cnedit-ref" min="0" max="60" step="5" value="30"></label>
+        <button class="ghost-btn sm" id="cnedit-undo" type="button" title="Deshacer (Ctrl+Z)">Deshacer</button>
+        <button class="ghost-btn sm" id="cnedit-reset" type="button" title="Vuelve al mapa detectado">Limpiar cambios</button>
+      </div>
+      <button class="icon-btn" data-close type="button"><span data-icon="x"></span></button>
+    </div>
+    <div class="zone-body">
+      <div class="zone-stage" id="cnedit-stage">
+        <div class="zone-canvas-wrap" id="cnedit-wrap">
+          <canvas id="cnedit-map"></canvas>
+          <img id="cnedit-ref-img" alt="">
+        </div>
+      </div>
+      <div class="zone-side">
+        <p class="tip">Negro = fondo: lo que pintes con <b>◌ Borrar</b> no se copia. Quita cuernos, cola, alas, pelo largo, texto… y deja solo el cuerpo.</p>
+        <p class="tip" id="cnedit-depth-tip">En Profundidad, más claro = más cerca. Si al borrar queda un hueco sobre el cuerpo (pelo que tapaba el hombro), rellénalo con <b>● Tono</b>: Alt+clic en el cuerpo de al lado para tomar su gris.</p>
+        <p class="tip">Borrar el pelo deja la cabeza "calva" en el mapa: describe el peinado en el prompt.</p>
+        <button class="primary-btn" id="cnedit-apply" type="button">Usar este mapa</button>
       </div>
     </div>
   </div>
