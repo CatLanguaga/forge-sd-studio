@@ -529,23 +529,34 @@ _CIVITAI_BASES = {"290640": "pony", "889818": "illustrious"}
 _RE_ILLU = re.compile(r"illu|noob|ilxl|(?:^|[^a-z])il{1,2}(?:[^a-z]|$)|(?:^|[^a-z])wai(?:[^a-z]|$)")
 
 
-def _st_header(path):
+def _st_tensors(path):
     """
-    Full safetensors header of `path`.
+    Full safetensors header of `path`, with tensor shapes.
 
     @param path: file path of a .safetensors model
-    @return: (metadata dict, list of tensor key names); ({}, []) when unreadable or not safetensors
+    @return: (metadata dict, {tensor key: shape list}); ({}, {}) when unreadable or not safetensors
     """
     try:
         with open(path, "rb") as f:
             n = struct.unpack("<Q", f.read(8))[0]
             if n <= 0 or n > 50_000_000:
-                return {}, []
+                return {}, {}
             head = json.loads(f.read(n).decode("utf-8"))
         md = head.pop("__metadata__", None) or {}
-        return md, list(head)
+        return md, {k: (v.get("shape") or []) if isinstance(v, dict) else [] for k, v in head.items()}
     except Exception:
-        return {}, []
+        return {}, {}
+
+
+def _st_header(path):
+    """
+    Full safetensors header of `path`, key names only.
+
+    @param path: file path of a .safetensors model
+    @return: (metadata dict, list of tensor key names); ({}, []) when unreadable or not safetensors
+    """
+    md, tensors = _st_tensors(path)
+    return md, list(tensors)
 
 
 def _detect_arch(md: dict, keys: list, name: str) -> str:
@@ -575,6 +586,9 @@ def _detect_arch(md: dict, keys: list, name: str) -> str:
     if keys:
         if has("double_blocks", "single_transformer_blocks", "single_blocks"):
             return "flux"
+        # Anima (Cosmos-Predict2 DiT): checked before Wan, both have cross_attn blocks
+        if has("adaln_modulation_cross_attn", "llm_adapter"):
+            return "anima"
         if has("cross_attn") and has("ffn."):
             return "wan"
         if has("conditioner.embedders.1", "lora_te2_", "text_encoder_2", "lora_unet_input_blocks_", "label_emb"):
@@ -633,6 +647,102 @@ def _model_profile(path: str, name: str) -> dict:
     prof = {"arch": arch, "family": _detect_family(md, os.path.basename(path)) if arch == "sdxl" else ""}
     with _header_lock:
         _header_cache[path] = (st.st_mtime, st.st_size, prof)
+    return prof
+
+
+# ---------------------------------------------------------------- VAE / text encoder <-> checkpoint domain
+
+# External components (Forge Neo "VAE / Text Encoder" modules) each image architecture cannot run without.
+# Architectures not listed (sdxl, sd15, sd2) carry their own VAE and text encoders: modules are optional
+# there (Studio only sends a VAE as a per-request override). Without these, Neo stops with e.g.
+# "AssertionError: You do not have Qwen3 state dict!". The UI uses this to pick the modules to load and to
+# warn about missing files before queueing. Add Flux etc. here when Studio supports them.
+ARCH_NEEDS = {
+    "anima": [
+        {"kind": "te", "label": "text encoder Qwen3 0.6B (qwen_3_06b_base)", "dir": "models/text_encoder"},
+        {"kind": "vae", "label": "VAE Qwen-Image o Wan 2.1 (qwen_image_vae)", "dir": "models/VAE"},
+    ],
+}
+
+_module_cache = {}  # path -> (mtime, size, {"kind", "arch"}); guarded by _header_lock
+
+
+def _detect_module(shapes: dict, name: str, path: str) -> dict:
+    """
+    What a Neo module file is and which checkpoint architectures it works with.
+
+    Evidence is the tensor layout (verified on this machine's files), then the file name:
+      - 2D VAE, 4 latent channels (decoder.conv_in [512, 4, 3, 3])      -> sdxl / sd15 / sd2
+      - 2D VAE, 16 latent channels (Flux "ae")                           -> flux
+      - 3D VAE, 16 channels (decoder.conv1 [384, 16, 3, 3, 3]): Wan 2.1 and Qwen-Image share it -> wan / anima
+        (the Wan 2.2 VAE has 48 channels and is not supported -> no architecture)
+      - Qwen3 0.6B (model.embed_tokens [151936, 1024])                   -> anima
+      - UMT5-XXL (shared [256384, 4096]) -> wan;  T5-XXL (shared [32128, 4096]) / CLIP-L -> flux
+
+    @param shapes: {tensor key: shape} from _st_tensors ({} for non-safetensors, e.g. GGUF)
+    @param name: file name, used when the layout says nothing
+    @param path: full path; a file under a "VAE" folder defaults to kind "vae", otherwise "te"
+    @return: {"kind": "vae"|"te", "arch": [architectures]}; arch [] = unknown or unsupported
+    """
+
+    def find(suffix):
+        for k, s in shapes.items():
+            if k.endswith(suffix):
+                return s
+        return None
+
+    n = (name or "").lower()
+    kind = "vae" if re.search(r"[\\/]vae[\\/]", path or "", re.I) else "te"
+
+    dec2d = find("decoder.conv_in.weight")
+    if dec2d and len(dec2d) == 4:
+        return {"kind": "vae", "arch": {4: ["sdxl", "sd15", "sd2"], 16: ["flux"]}.get(dec2d[1], [])}
+    dec3d = find("decoder.conv1.weight")
+    if dec3d and len(dec3d) == 5:
+        return {"kind": "vae", "arch": ["wan", "anima"] if dec3d[1] == 16 else []}
+    emb = find("embed_tokens.weight")
+    if emb and len(emb) == 2:
+        return {"kind": "te", "arch": ["anima"] if emb[1] == 1024 else []}
+    shared = find("shared.weight")
+    if shared and len(shared) == 2:
+        return {"kind": "te", "arch": {256384: ["wan"], 32128: ["flux"]}.get(shared[0], [])}
+    if find("text_model.encoder.layers.0.self_attn.q_proj.weight"):
+        return {"kind": "te", "arch": ["flux"]}
+
+    # name fallback (GGUF text encoders, unusual key layouts)
+    if kind == "vae" or "vae" in n:
+        if "2.2" in n or "2_2" in n:
+            return {"kind": "vae", "arch": []}
+        if "wan" in n or "qwen" in n:
+            return {"kind": "vae", "arch": ["wan", "anima"]}
+        if re.search(r"sdxl|xl", n):
+            return {"kind": "vae", "arch": ["sdxl", "sd15", "sd2"]}
+        if "flux" in n or n.startswith("ae."):
+            return {"kind": "vae", "arch": ["flux"]}
+        return {"kind": "vae", "arch": []}
+    if re.search(r"qwen_?3_?0\.?6b|qwen3.?0\.?6", n):
+        return {"kind": "te", "arch": ["anima"]}
+    if "umt5" in n:
+        return {"kind": "te", "arch": ["wan"]}
+    if "t5xxl" in n or "clip_l" in n:
+        return {"kind": "te", "arch": ["flux"]}
+    return {"kind": kind, "arch": []}
+
+
+def _module_profile(path: str, name: str) -> dict:
+    """_detect_module for a file, cached by (mtime, size) like _model_profile."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {"kind": "vae" if re.search(r"[\\/]vae[\\/]", path or "", re.I) else "te", "arch": []}
+    with _header_lock:
+        hit = _module_cache.get(path)
+        if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
+            return hit[2]
+    _md, shapes = _st_tensors(path) if path.lower().endswith(".safetensors") else ({}, {})
+    prof = _detect_module(shapes, name, path)
+    with _header_lock:
+        _module_cache[path] = (st.st_mtime, st.st_size, prof)
     return prof
 
 
@@ -1135,10 +1245,13 @@ def on_app_started(_demo, app: FastAPI):
     @app.get("/studio/api/compat")
     def model_compat():
         """
-        Architecture profile of every checkpoint and LoRA, so the UI can mark LoRAs that don't fit the
-        active checkpoint. Sync def -> FastAPI runs it in a worker thread (it reads file headers).
+        Architecture profile of every checkpoint, LoRA and (Forge Neo) VAE / text-encoder module, so the
+        UI can mark LoRAs that don't fit the active checkpoint, list only compatible VAEs and load the
+        modules an architecture needs. Sync def -> FastAPI runs it in a worker thread (it reads file headers).
 
-        @return: {"checkpoints": {title: {"arch", "family"}}, "loras": {name: {"arch", "family"}}}
+        @return: {"checkpoints": {title: {"arch", "family"}}, "loras": {name: {"arch", "family"}},
+                  "modules": {file name: {"kind": "vae"|"te", "arch": [...]}}  ({} outside Neo),
+                  "needs": ARCH_NEEDS}
         """
         ckpts = {info.title: _model_profile(info.filename, info.title) for info in list(sd_models.checkpoints_list.values())}
         nets = _networks()
@@ -1146,7 +1259,9 @@ def on_app_started(_demo, app: FastAPI):
         if nets is not None:
             for net in list(nets.available_networks.values()):
                 loras[net.name] = _model_profile(net.filename, net.name)
-        return {"checkpoints": ckpts, "loras": loras}
+        neo = _neo_main_entry()
+        mods = {name: _module_profile(path, name) for name, path in _neo_module_list(neo).items()} if neo else {}
+        return {"checkpoints": ckpts, "loras": loras, "modules": mods, "needs": ARCH_NEEDS}
 
     @app.get("/studio/api/video-models")
     async def video_models():

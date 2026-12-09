@@ -455,7 +455,73 @@ async function loadVaes() {
   try { const v = await api('/sdapi/v1/sd-vae'); S.neo = false; return v; } catch (e) { if (e.status !== 404) throw e; }
   const mods = await api('/sdapi/v1/sd-modules');
   S.neo = true;
+  S.modules = mods; // VAEs + text encoders: requiredModules() picks from here
   return mods.filter((m) => /[\\/]vae[\\/]/i.test(m.filename || ''));
+}
+
+/* ----------------------------------------------------------------------- VAE / TE domain per checkpoint */
+/** Architecture of a checkpoint ('sdxl', 'anima'…) from /studio/api/compat, '' when unknown. */
+const ckptArch = (title = S.model) => S.compat?.checkpoints?.[title]?.arch || '';
+/**
+ * Components an architecture cannot run without (server ARCH_NEEDS), e.g. Anima: Qwen3 TE + Qwen/Wan VAE.
+ * @returns {Array<{kind: 'vae'|'te', label: string, dir: string}>}  [] for SDXL/SD1.5 (own VAE + TE)
+ */
+const archNeeds = (title = S.model) => S.compat?.needs?.[ckptArch(title)] || [];
+/** True when the checkpoint's VAE travels as a Neo module (with its TE) instead of the per-request override. */
+const vaeAsModule = (title = S.model) => archNeeds(title).some((n) => n.kind === 'vae');
+/**
+ * Whether a VAE / TE module file can be used with a checkpoint.
+ * Unknown module or unknown checkpoint architecture -> true (shown; the server could not tell).
+ * @param {string} name   module file name (model_name of /sdapi/v1/sd-modules)
+ * @param {string} [title] checkpoint title, default the active one
+ */
+function fitsModel(name, title = S.model) {
+  const m = S.compat?.modules?.[name], a = ckptArch(title);
+  if (!m || !m.arch?.length || !a) return true;
+  return m.arch.includes(a);
+}
+/** Preferred file per architecture when several fit (Anima's own VAE before the Wan one). */
+const MODULE_PREFER = { anima: /qwen/i };
+/**
+ * Modules (Forge Neo) to load with a checkpoint, and what is missing.
+ * Only files confirmed for the architecture count (unknown ones are not loaded blindly).
+ * The VAE is the one picked in Studio (S.st.vae) when it fits, else the preferred / first compatible.
+ * @param {string} [title] checkpoint title, default the active one
+ * @param {string} [vae]   VAE choice ('Automatic' = preferred), default the one picked in Studio
+ * @returns {{mods: string[], missing: Array<{kind, label, dir}>}}  mods = module file names; [] for SDXL
+ */
+function requiredModules(title = S.model, vae = S.st.vae) {
+  const needs = archNeeds(title), a = ckptArch(title), mods = [], missing = [];
+  const prefer = MODULE_PREFER[a];
+  needs.forEach((n) => {
+    const cands = (S.modules || []).map((m) => m.model_name)
+      .filter((f) => S.compat?.modules?.[f]?.kind === n.kind && S.compat.modules[f].arch?.includes(a) && !mods.includes(f))
+      .sort((x, y) => (prefer ? Number(!prefer.test(x)) - Number(!prefer.test(y)) : 0) || x.localeCompare(y));
+    const pick = n.kind === 'vae' && cands.includes(vae) ? vae : cands[0];
+    if (pick) mods.push(pick); else missing.push(n);
+  });
+  return { mods, missing };
+}
+/** One-line message for missing components, or '' when the checkpoint has all it needs. */
+function missingText(title = S.model) {
+  const { missing } = requiredModules(title);
+  if (!missing.length) return '';
+  return `${ARCH_LABEL[ckptArch(title)] || shortName(title)} necesita: ` + missing.map((n) => `${n.label} en ${n.dir}`).join('; ');
+}
+/**
+ * After the active checkpoint changes architecture: remember the VAE used with the old one and restore the
+ * one last used with the new one (per architecture, localStorage studio.vae.<arch>), so an SDXL VAE never
+ * reaches Anima and vice versa. Falls back to 'Automatic' when the remembered one is gone or does not fit.
+ * @param {string} prevTitle  checkpoint that was active before
+ */
+function swapVaeDomain(prevTitle) {
+  const from = ckptArch(prevTitle), to = ckptArch();
+  if (from === to) return;
+  if (from) store.set('studio.vae.' + from, S.st.vae);
+  const saved = resolveVae(store.get('studio.vae.' + to, 'Automatic'));
+  S.st.vae = saved && (['Automatic', 'None'].includes(saved) || fitsModel(saved)) ? saved : 'Automatic';
+  if (S.st.vae === 'None' && vaeAsModule()) S.st.vae = 'Automatic';
+  persist();
 }
 /**
  * Value for override_settings.sd_vae, per backend.
@@ -466,7 +532,10 @@ async function loadVaes() {
  * @returns {string|undefined}
  */
 function vaeOverride(name) {
-  const v = resolveVae(name) || 'Automatic';
+  // Anima & co.: the VAE is loaded as a module with the text encoder (ensureImageModel), not overridden.
+  if (vaeAsModule()) return undefined;
+  let v = resolveVae(name) || 'Automatic';
+  if (!['Automatic', 'None'].includes(v) && !fitsModel(v)) v = 'Automatic'; // other domain (e.g. Wan VAE on SDXL)
   if (!S.neo) return v;
   return S.vaes.find((x) => x.model_name === v)?.filename;
 }
@@ -512,10 +581,11 @@ async function loadServer() {
     const remembered = store.get('studio.imageModel', '');
     S.model = !isVideoModel(srv) ? srv : (imgModels.find((m) => m.title === remembered) || imgModels[0] || {}).title || srv;
     if (!isVideoModel(S.model)) store.set('studio.imageModel', S.model);
-    fillSelect('#vae-select', vaeOptions().map(([v]) => v), vaeOptions().map(([, l]) => l));
     const vae = resolveVae(S.st.vae);
     if (!vae) toast('VAE guardado no encontrado: ' + S.st.vae + '. Usando Automático.', 'err');
-    S.st.vae = vae || 'Automatic';
+    // a saved VAE from another domain (e.g. SDXL VAE while the active model is Anima) silently resets
+    S.st.vae = vae && (['Automatic', 'None'].includes(vae) || fitsModel(vae)) && !(vae === 'None' && vaeAsModule()) ? vae : 'Automatic';
+    refillVaeSelect();
     S.ultra = (upscalers.find((u) => /ultrasharp/i.test(u.name)) || upscalers.find((u) => /R-ESRGAN 4x\+$/.test(u.name)) || upscalers.find((u) => u.name !== 'None') || {}).name || 'Lanczos';
     if (opts.show_progress_every_n_steps > 3 || opts.show_progress_every_n_steps < 1) api('/sdapi/v1/options', { show_progress_every_n_steps: 3, live_previews_enable: true }).catch(() => {});
 
@@ -581,7 +651,11 @@ async function setCheckpoint(title) {
     // Safe path: the server saves the checkpoint and restarts itself (hot-swap leaks RAM and segfaults).
     const r = await api('/studio/api/switch-checkpoint', { title });
     if (r.restart) await waitForRestart(r.title, (msg) => busy(msg + ' — ' + shortName(title)));
-    S.model = r.title; store.set('studio.imageModel', r.title); toast('Modelo listo: ' + shortName(title), 'ok');
+    const prev = S.model;
+    S.model = r.title; store.set('studio.imageModel', r.title);
+    swapVaeDomain(prev); refillVaeSelect();
+    const miss = missingText();
+    if (miss) toast(miss, 'err'); else toast('Modelo listo: ' + shortName(title), 'ok');
   } catch (e) { toast('Error al cambiar modelo: ' + e.message, 'err'); return false; }
   finally { busy(''); }
   renderModelCard(); renderModelsPage(); renderLoraChips(); // compat marks depend on the active model
@@ -609,6 +683,18 @@ function loraCompat(name) {
   if (l.arch !== m.arch) return { lvl: 'bad', sym: '✕', tip: `Incompatible: LoRA para ${lt}, modelo activo ${mt}.` };
   if (l.family && m.family && l.family !== m.family) return { lvl: 'warn', sym: '≈', tip: `Parcial: LoRA entrenada en ${lt}, modelo activo ${mt}. Carga, pero con menos fidelidad.` };
   return { lvl: 'ok', sym: '✓', tip: `Compatible: ${lt}` + (l.family && m.family ? '' : ' (familia no confirmada)') + '.' };
+}
+/**
+ * Whether a LoRA passes the architecture filter of the LoRA grid.
+ * LoRAs with unknown architecture always pass, so nothing disappears just for lacking header data.
+ * @param {string} name  LoRA name as in /sdapi/v1/loras
+ * @param {'auto'|'sdxl'|'anima'|'all'} mode  'auto' follows the active checkpoint (passes all if its arch is unknown)
+ * @returns {boolean}
+ */
+function loraMatchesArch(name, mode) {
+  const want = mode === 'auto' ? ckptArch() : mode;
+  const arch = S.compat?.loras?.[name]?.arch;
+  return !want || want === 'all' || !arch || arch === want;
 }
 /** Small colored mark (✓ ≈ ✕ ?) with the explanation as tooltip. */
 function compatBadge(name) {
@@ -663,7 +749,19 @@ async function waitForRestart(title, onStatus) {
 }
 /** VAE choices for selects/chips: [value, label]. 'Automatic' = the checkpoint's own / server default. */
 function vaeOptions() {
-  return [['Automatic', 'Automático'], ['None', 'Ninguno'], ...S.vaes.map((v) => [v.model_name, shortName(v.model_name)])];
+  const own = S.vaes.filter((v) => fitsModel(v.model_name)).map((v) => [v.model_name, shortName(v.model_name)]);
+  if (vaeAsModule()) {
+    // the checkpoint has no VAE of its own: "Ninguno" would crash; "Automático" = preferred compatible file
+    const auto = requiredModules(S.model, 'Automatic').mods.find((f) => S.compat.modules[f].kind === 'vae');
+    return [['Automatic', auto ? `Automático (${shortName(auto)})` : 'Automático'], ...own];
+  }
+  return [['Automatic', 'Automático'], ['None', 'Ninguno'], ...own];
+}
+/** Rebuild #vae-select for the active checkpoint's domain (vaeOptions) and select the current VAE. */
+function refillVaeSelect() {
+  const o = vaeOptions();
+  fillSelect('#vae-select', o.map(([v]) => v), o.map(([, l]) => l));
+  setSel('#vae-select', S.st.vae);
 }
 function vaeLabel(v) { return v === 'Automatic' ? 'Automático' : v === 'None' ? 'Ninguno' : shortName(v); }
 /** Map any VAE name (infotext, saved config, file name with extension) to a known option value, or null. */
@@ -1001,6 +1099,10 @@ function modelCard(kind, item, opts = {}) {
   const card = el('button', 'm-card' + (opts.active ? ' active' : '')); card.type = 'button';
   const cover = coverEl('cover', kind, name);
   if (opts.active) cover.append(el('span', 'tag', kind === 'lora' ? 'Activa' : 'En uso'));
+  if (kind === 'checkpoint' && S.neo) {
+    const miss = missingText(name);
+    if (miss) { const w = el('span', 'compat compat-warn', '⚠'); w.title = miss; w.setAttribute('aria-label', miss); cover.append(w); }
+  }
   card.append(cover);
   const body = el('div', 'body', `<div class="title">${esc(shortName(kind === 'lora' ? loraLabel(item.name) : name))}</div>`);
   if (kind === 'lora') {
@@ -1047,7 +1149,10 @@ function renderModelsPage() {
   renderLoraGrid($('#lora-grid-page'), $('#lora-search-page').value);
 }
 /**
- * Render a LoRA grid (Models page or picker) with a category filter row on top.
+ * Render a LoRA grid (Models page or picker) with two filter rows on top: architecture and category.
+ * - Architecture (loraMatchesArch): "Compatibles" (default, follows the checkpoint), Illustrious/SDXL,
+ *   Anima or all. It applies first, so category counts only include what it lets through.
+ *   Active LoRAs are never hidden by it (they must stay removable). Persists in localStorage.
  * - "Todas": cards grouped in one section per category (LORA_CATS order).
  *   Favorites (lora_favorites.json) also get their own "★ Favoritas" section at the top.
  * - "★ Favoritas": only favorites, still grouped by category.
@@ -1061,8 +1166,26 @@ function renderLoraGrid(grid, filter = '') {
   grid.innerHTML = '';
   const f = filter.toLowerCase();
   const isActive = (l) => S.st.loras.some((x) => x.name === l.name);
-  const items = S.loras.map((l) => ({ l, cat: loraCategory(l.name).id }))
+  const found = S.loras.map((l) => ({ l, cat: loraCategory(l.name).id }))
     .filter(({ l, cat }) => !f || (l.name + ' ' + (l.alias || '') + ' ' + (S.loraNames[l.name] || '') + ' ' + loraCatLabel(cat)).toLowerCase().includes(f));
+  // architecture filter row
+  const arch = store.get('studio.loraArch', 'auto');
+  const byArch = (mode) => found.filter(({ l }) => isActive(l) || loraMatchesArch(l.name, mode));
+  const items = byArch(arch);
+  const archChips = el('div', 'chips lora-cat-chips');
+  const ck = ckptArch();
+  [
+    ['auto', 'Compatibles', ck ? `Compatibles con el modelo activo (${ARCH_LABEL[ck]})` : 'No se pudo leer el modelo activo: se muestran todas.'],
+    ['sdxl', 'Illustrious/SDXL', 'LoRAs SDXL: Illustrious, Noob, Pony…'],
+    ['anima', 'Anima', 'LoRAs para Anima'],
+    ['all', 'Cualquier base', 'Sin filtrar por arquitectura'],
+  ].forEach(([id, label, tip]) => {
+    const b = el('button', 'chip' + (arch === id ? ' active' : ''), `${esc(label)} <span class="n">${byArch(id).length}</span>`);
+    b.type = 'button'; b.title = tip;
+    b.onclick = () => { store.set('studio.loraArch', id); renderLoraGrid(grid, filter); };
+    archChips.append(b);
+  });
+  if (S.loras.length) grid.append(archChips);
   const cats = loraCatList();
   const counts = {}; items.forEach(({ cat }) => { counts[cat] = (counts[cat] || 0) + 1; });
   const favCount = items.filter(({ l }) => isLoraFav(l.name)).length;
@@ -1081,7 +1204,10 @@ function renderLoraGrid(grid, filter = '') {
   if (favCount) chip('fav', '★ Favoritas', favCount, 'LoRAs marcadas con la estrella');
   cats.forEach((c) => { if (counts[c.id]) chip(c.id, c.label, counts[c.id], c.tip); });
   if (S.loras.length) grid.append(chips);
-  if (!items.length) { grid.append(el('div', 'muted', S.loras.length ? 'Sin resultados.' : 'No hay LoRAs en models/Lora.')); return; }
+  if (!items.length) {
+    const why = !S.loras.length ? 'No hay LoRAs en models/Lora.' : found.length ? 'Sin LoRAs para esta arquitectura.' : 'Sin resultados.';
+    grid.append(el('div', 'muted', why)); return;
+  }
   const card = (l) => {
     const active = isActive(l);
     const trig = loraTriggers(l);
@@ -1444,6 +1570,9 @@ function generate() {
 }
 
 function enqueue(job) {
+  // Image jobs on a model whose VAE / text encoder files are missing would end in a Forge AssertionError.
+  const miss = job.kind !== 'video' && job.kind !== 'upscale' && S.neo ? missingText() : '';
+  if (miss) { toast(miss, 'err'); return; }
   job.id = uid(); job.state = 'queued';
   job.card = taskCard(job);
   updateTaskActions(job);
@@ -3071,15 +3200,18 @@ function bindVideo() {
 /** Server-side checkpoint + VAE/TE modules (Neo). */
 const serverModel = () => api('/studio/api/server-model');
 /**
- * Before an image job: if a video job left the server on Wan (checkpoint and/or umt5 + Wan VAE
- * modules), switch back to the image checkpoint and clear those modules. No-op on reForge.
+ * Before an image job: make the server load the image checkpoint with exactly the modules its
+ * architecture needs (requiredModules): Qwen3 TE + VAE for Anima, none for SDXL. This also clears
+ * what a video job left behind (Wan checkpoint, umt5 + Wan VAE) or another architecture's modules.
+ * The swap itself happens lazily on the next generation. No-op on reForge.
  */
 async function ensureImageModel() {
   if (!S.neo || !S.model) return;
   const srv = await serverModel().catch(() => null); if (!srv) return;
-  const vidMods = (srv.modules || []).some((m) => /umt5|wan/i.test(m));
-  if (srv.title === S.model && !vidMods) return;
-  await api('/studio/api/switch-checkpoint', { title: S.model, modules: vidMods ? [] : undefined });
+  const want = requiredModules().mods, have = srv.modules || [];
+  const same = want.length === have.length && want.every((m) => have.includes(m));
+  if (srv.title === S.model && same) return;
+  await api('/studio/api/switch-checkpoint', { title: S.model, modules: want });
 }
 /** Before a video job: load the Wan low-noise checkpoint with umt5 + Wan VAE (lazy, on next generation). */
 async function ensureVideoModel(vm) {
