@@ -1574,6 +1574,8 @@ function enqueue(job) {
   const miss = job.kind !== 'video' && job.kind !== 'upscale' && S.neo ? missingText() : '';
   if (miss) { toast(miss, 'err'); return; }
   job.id = uid(); job.state = 'queued';
+  // Shown by the lightbox for slots still in the queue (see sessionList / renderParams).
+  job.model = S.model; job.queuedAt = Date.now(); job.preview = null; job.previewSlot = -1;
   job.card = taskCard(job);
   updateTaskActions(job);
   S.queue.push(job); setStatus(); pump();
@@ -1615,6 +1617,7 @@ async function runJob(job) {
     stop(); job.state = 'error';
     const err = el('div', 'task-error', esc('Error: ' + e.message)); job.card.querySelector('.task-grid').replaceWith(err);
     updateTaskActions(job);
+    lbRefreshJob(job);
     toast('Falló la generación: ' + e.message, 'err');
   }
 }
@@ -1647,6 +1650,8 @@ async function runPerImage(job) {
       job.records.push(...recs);
       // Swap this slot's placeholder for the finished image right away.
       if (recs[0] && grid.children[i]) grid.children[i].replaceWith(thumb(recs[0], job.records));
+      job.preview = null; job.previewSlot = -1;
+      lbRefreshJob(job);
     } catch (e) { return e; }
   }
   return null;
@@ -1668,7 +1673,13 @@ function startPolling(job) {
           // Finished slots no longer have a placeholder, so the first remaining one is the current image.
           const phs = job.card.querySelectorAll('.placeholder');
           const slot = phs[Math.min(idx, phs.length - 1)];
-          if (slot) { let im = $('img', slot); if (!im) { im = el('img'); slot.textContent = ''; slot.append(im); } im.src = toDataURL(p.current_image); }
+          if (slot) {
+            let im = $('img', slot); if (!im) { im = el('img'); slot.textContent = ''; slot.append(im); }
+            im.src = toDataURL(p.current_image);
+            // Live preview for the lightbox when it is showing this pending slot.
+            job.preview = im.src; job.previewSlot = slot.parentElement?._pending?.i ?? -1;
+            lbRefreshJob(job);
+          }
         }
       } catch { /* transient */ }
       await sleep(700);
@@ -1707,7 +1718,10 @@ function taskCard(job) {
   $('.task-title', c).title = job.title || '';
   const grid = $('.task-grid', c);
   for (let i = 0; i < job.count; i++) {
-    const t = el('div', 'thumb-card'); t.style.cursor = 'default';
+    // Pending slot: clickable, opens the lightbox with its parameters and live preview (sessionList).
+    const t = el('div', 'thumb-card pending-slot'); t._pending = { job, i };
+    t.title = 'Ver parámetros';
+    t.onclick = () => openSessionLightbox(t);
     const ph = el('div', 'placeholder', i === 0 ? 'En cola…' : ''); ph.style.setProperty('--ar', job.ar || 0.75);
     t.append(ph); grid.append(t);
   }
@@ -1750,6 +1764,7 @@ function fillTask(job) {
   if (!job.records.length) grid.append(el('div', 'task-error', 'Cancelado, sin imágenes.'));
   job.records.forEach((r) => grid.append(thumb(r, job.records)));
   updateTaskActions(job);
+  lbRefreshJob(job);
   if (!$('#view-gallery').classList.contains('active')) return;
   renderGallery();
 }
@@ -1780,7 +1795,9 @@ function thumb(r, list) {
   const fav = el('button', 'fav' + (r.fav ? ' on' : ''), icon('star')); fav.type = 'button'; fav.title = 'Favorita';
   fav.onclick = (e) => { e.stopPropagation(); toggleFav(r); };
   t.append(fav);
-  t.onclick = () => openLightbox(list, list.indexOf(r));
+  t._rec = r;
+  // In the Sesión feed the arrows walk every image of the feed; elsewhere (Creaciones) only `list`.
+  t.onclick = () => (t.closest('#feed') ? openSessionLightbox(t) : openLightbox(list, list.indexOf(r)));
   return t;
 }
 async function toggleFav(r) {
@@ -2083,13 +2100,103 @@ async function applyZoneEdit() {
 }
 
 /* ======================================================================= lightbox */
-const LB = { list: [], i: 0 };
+/**
+ * Lightbox state.
+ * - list: entries being browsed (history records, or pending-slot entries from sessionList()).
+ * - i: index of the entry on screen.
+ * - session: true when opened from the Sesión feed; the arrows then rebuild the list from the feed
+ *   on every step (lbStep), so jobs queued or finished while the lightbox is open are included.
+ */
+const LB = { list: [], i: 0, session: false };
 function openLightbox(list, i) {
+  LB.session = false;
   LB.list = list; LB.i = Math.max(0, i); $('#lightbox').hidden = false; renderLightbox();
 }
+/**
+ * Every image slot of the Sesión feed in visual order (newest task first; inside a task, image 1→n).
+ * Finished slots give their history record (thumb() sets card._rec). Slots still queued or running
+ * give a pending entry built from the job: renderLightbox shows its live preview and the
+ * parameters it was queued with (job.st), so they can be checked before the image is done.
+ * @returns {object[]} records and pending entries ({pending:true, job, i, key, kind, params, model, seed, created})
+ */
+function sessionList() {
+  return $$('#feed .task .thumb-card').map((t) => {
+    if (t._rec) return t._rec;
+    const p = t._pending; if (!p) return null;
+    const { job, i } = p;
+    return { pending: true, job, i, key: job.id + ':' + i, kind: job.kind, params: job.st, model: job.model, vae: job.st?.vae, seed: job.st?.seed ?? -1, created: job.queuedAt };
+  }).filter(Boolean);
+}
+/** Stable identity of a lightbox entry: record id, or job id + slot for a pending slot. */
+const lbKey = (x) => (x?.pending ? x.key : x?.id);
+/**
+ * Record that replaced a pending slot once it finished, or null while it is still pending.
+ * Per-image jobs fill job.records in slot order; single-request jobs fill it all at the end.
+ */
+function pendingResult(x) {
+  const recs = x.job.records;
+  if (!recs || !(x.job.split || x.job.state === 'done')) return null;
+  return recs[x.i] || null;
+}
+/** Open the lightbox on a card of the Sesión feed, browsing the whole feed (see sessionList). */
+function openSessionLightbox(card) {
+  const list = sessionList();
+  const want = card._rec ? card._rec.id : card._pending && card._pending.job.id + ':' + card._pending.i;
+  openLightbox(list, list.findIndex((x) => lbKey(x) === want));
+  LB.session = true;
+}
+/**
+ * Move the lightbox d entries (-1 left, +1 right). In session mode the feed is re-read first and the
+ * current entry is found again by key (a pending slot that finished is matched to its record).
+ */
+function lbStep(d) {
+  if (LB.session) {
+    const cur = LB.list[LB.i];
+    const done = cur?.pending ? pendingResult(cur) : null;
+    const key = done ? done.id : lbKey(cur);
+    const list = sessionList();
+    const at = list.findIndex((x) => lbKey(x) === key);
+    if (at >= 0) { LB.list = list; LB.i = at; }
+  }
+  const n = LB.i + d;
+  if (n < 0 || n >= LB.list.length) return;
+  LB.i = n; renderLightbox();
+}
+/** Re-render the lightbox if it is showing a pending slot of `job` (preview, finished or failed). */
+function lbRefreshJob(job) {
+  if ($('#lightbox').hidden) return;
+  const cur = LB.list[LB.i];
+  if (cur?.pending && cur.job === job) renderLightbox();
+}
 function closeLightbox() { $('#lightbox').hidden = true; const v = $('#lb-video'); v.pause(); v.removeAttribute('src'); v.load(); }
+/**
+ * Pending slot on screen: live preview (only the slot being generated has one) or a status label,
+ * every action hidden (.pending on #lightbox), and the parameters the job was queued with.
+ */
+function renderLightboxPending(r) {
+  const lb = $('#lightbox'), stage = $('#lb-stage'), img = $('#lb-img'), v = $('#lb-video');
+  lb.classList.add('pending');
+  v.pause(); v.removeAttribute('src'); v.hidden = true;
+  const st = r.job.state;
+  const live = st === 'running' && r.job.previewSlot === r.i && r.job.preview;
+  img.hidden = !live;
+  if (live) img.src = r.job.preview; else img.removeAttribute('src');
+  const label = { queued: 'En cola…', running: live ? '' : 'Generando…', error: 'Falló', cancelled: 'Cancelado', done: 'Sin imagen' }[st] ?? '';
+  stage.classList.toggle('pending-stage', !live);
+  stage.classList.remove('sensitive');
+  stage.dataset.label = label ? tr(label) : '';
+  $('#lb-prev').hidden = LB.i <= 0; $('#lb-next').hidden = LB.i >= LB.list.length - 1;
+  renderParams($('#lb-meta'), null, r);
+}
 function renderLightbox() {
-  const r = LB.list[LB.i]; if (!r) { closeLightbox(); return; }
+  let r = LB.list[LB.i]; if (!r) { closeLightbox(); return; }
+  if (r.pending) {
+    // The slot may have finished since the list was built: swap in its record.
+    const done = pendingResult(r);
+    if (!done) { renderLightboxPending(r); return; }
+    r = LB.list[LB.i] = done;
+  }
+  $('#lightbox').classList.remove('pending'); $('#lb-stage').classList.remove('pending-stage');
   const isVid = r.kind === 'video', v = $('#lb-video');
   $('#lb-img').hidden = isVid; v.hidden = !isVid;
   if (isVid) { if (v.getAttribute('src') !== recURL(r)) { v.src = recURL(r); v.play().catch(() => {}); } }
@@ -2113,8 +2220,8 @@ function bindLightbox() {
     const r = LB.list[LB.i];
     if (r && $('#lb-stage').classList.contains('sensitive')) { revealRecord(r); renderLightbox(); }
   });
-  $('#lb-prev').onclick = () => { LB.i--; renderLightbox(); };
-  $('#lb-next').onclick = () => { LB.i++; renderLightbox(); };
+  $('#lb-prev').onclick = () => lbStep(-1);
+  $('#lb-next').onclick = () => lbStep(1);
   $('#lb-fav').onclick = () => toggleFav(LB.list[LB.i]);
   $('#lb-download').onclick = () => {
     const r = LB.list[LB.i]; const a = el('a'); a.href = recURL(r);
@@ -3079,18 +3186,42 @@ function renderParams(dl, parsed, rec) {
   const P = parsed?.params || {};
   if (Object.keys(P).length) {
     PARAM_ROWS.forEach(([label, key]) => add(label, P[key], key === 'Seed' ? 'seed' : ''));
-  } else if (rec?.params) {
+  } else if (rec?.params && rec.kind === 'video') {
+    // Video snapshot keeps its own vid* settings (VID_DEFAULTS); the image fields would be misleading.
     const st = rec.params;
-    add('Seed', rec.seed >= 0 ? rec.seed : undefined, 'seed');
-    add('Modelo', shortName(rec.model));
+    add('Seed', st.vidSeed >= 0 ? st.vidSeed : 'Aleatoria', 'seed');
+    if (st.width && st.height) add('Tamaño', `${st.width} × ${st.height}`);
+    add('Frames', st.vidFrames && vidRealFrames(st.vidFrames));
+    add('Pasos', st.vidSteps); add('CFG', st.vidCfg); add('Shift', st.vidShift);
+    add('Prompt', st.vidPrompt, 'big'); add('Negativo', st.vidNegative, 'big');
+    if (rec.created) add(rec.pending ? 'En cola desde' : 'Fecha', new Date(rec.created).toLocaleString());
+    return;
+  } else if (rec?.params) {
+    // No infotext (pending slot of the Sesión feed, or an old record): rebuild from the settings
+    // snapshot the job was queued with, so what was asked for can be checked before it finishes.
+    const st = rec.params;
+    add('Seed', rec.seed >= 0 ? rec.seed : (rec.pending ? 'Aleatoria' : undefined), 'seed');
+    if (st.width && st.height) add('Tamaño', `${st.width} × ${st.height}`);
+    add('Modelo', shortName(rec.model || ''));
+    if (rec.pending || (rec.vae && rec.vae !== 'Automatic')) add('VAE', rec.vae || st.vae);
     if (st.steps) { add('Pasos', st.steps); add('Sampler', st.sampler); add('Scheduler', st.scheduler); add('CFG', st.cfg); }
+    add('Clip skip', st.clip);
+    if (rec.kind === 'img2img') add('Denoise', st.baseDenoise);
+    if (rec.kind === 'txt2img' && st.hires) add('Hires', `x${st.hrScale} · denoise ${st.hrDenoise} · ${st.hrSteps} pasos`);
+    if (st.subseedStrength > 0) { add('Seed variación', st.subseed >= 0 ? st.subseed : 'Aleatoria'); add('Fuerza variación', st.subseedStrength); }
+    if (st.adetailer) add('ADetailer', `Sí · fuerza ${st.adDenoise}`);
+    if (st.pose) add('Referencia', CN_TYPES[st.cnType]?.label || 'Sí');
   }
   const prompt = parsed ? parsed.prompt : rec?.params?.prompt;
-  const loras = parsed ? [...parsed.prompt.matchAll(LORA_RE)].map((m) => `${loraLabel(m[1])} (${m[2]})`) : (rec?.params?.loras || []).map((l) => `${loraLabel(l.name)} (${l.weight})`);
+  // Snapshot LoRAs: name (weight), plus its ADetailer zone when it has one; weight 0 = off.
+  const snapLora = (l) => `${loraLabel(l.name)} (${l.weight})` + (loraZone(l) !== 'all' ? ` → ${tr(zoneLabel(loraZone(l), l.zoneClass))}` : '');
+  const loras = parsed ? [...parsed.prompt.matchAll(LORA_RE)].map((m) => `${loraLabel(m[1])} (${m[2]})`) : (rec?.params?.loras || []).filter((l) => l.weight !== 0).map(snapLora);
   if (loras.length) add('LoRAs', loras.join(', '));
   add('Prompt', prompt, 'big');
+  // Personajes por zona: one line per region (the scene prompt above is common to all).
+  if (!parsed && rec?.params?.couple?.on) rec.params.couple.regions.forEach((rg, i) => add(`Zona ${i + 1}`, rg.prompt, 'big'));
   add('Negativo', parsed ? parsed.negative : rec?.params?.negative, 'big');
-  if (rec) add('Fecha', new Date(rec.created).toLocaleString());
+  if (rec) add(rec.pending ? 'En cola desde' : 'Fecha', new Date(rec.created).toLocaleString());
   if (!dl.children.length) dl.append(el('dd', 'muted', 'Sin parámetros guardados.'));
 }
 
@@ -3650,8 +3781,8 @@ function bindGlobal() {
       else if (GSEL.on) setSelecting(false); // leave "Seleccionar" mode in Creaciones
     }
     if (!$('#lightbox').hidden && !e.target.matches('input, textarea')) {
-      if (e.key === 'ArrowLeft' && LB.i > 0) { LB.i--; renderLightbox(); }
-      if (e.key === 'ArrowRight' && LB.i < LB.list.length - 1) { LB.i++; renderLightbox(); }
+      if (e.key === 'ArrowLeft') lbStep(-1);
+      if (e.key === 'ArrowRight') lbStep(1);
     }
   });
   $('#only-favs').onchange = renderGallery;

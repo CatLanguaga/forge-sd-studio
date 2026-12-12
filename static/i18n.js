@@ -155,6 +155,7 @@ const EN = {
   'Imagen {0} de {1} falló: {2}. Las {3} anteriores quedaron guardadas.': 'Image {0} of {1} failed: {2}. The previous {3} were saved.', 'Falló la imagen {0}; se guardaron {1}.': 'Image {0} failed; {1} were saved.', 'Falló la generación: {0}': 'Generation failed: {0}',
   'Forge Couple falló: imagen incompleta. Mira la consola de Forge.': 'Forge Couple failed: incomplete image. Check the Forge console.', 'En cola…': 'Queued…', 'Generando…': 'Generating…', 'Saltar': 'Skip', 'Saltar la imagen actual': 'Skip the current image',
   'Otra vez': 'Again', 'Repetir (seed nueva si era aleatoria)': 'Repeat (new seed if it was random)', 'Mismos ajustes, seeds nuevas': 'Same settings, new seeds', 'Cancelando… (se conserva lo ya generado)': 'Cancelling… (finished images are kept)', 'Cancelado, sin imágenes.': 'Cancelled, no images.',
+  'Ver parámetros': 'View parameters', 'Falló': 'Failed', 'Cancelado': 'Cancelled', 'Sin imagen': 'No image', 'En cola desde': 'Queued at', 'Sí · fuerza {0}': 'Yes · strength {0}', 'x{0} · denoise {1} · {2} pasos': 'x{0} · denoise {1} · {2} steps', 'Sí': 'Yes',
   'Copiar seed': 'Copy seed', 'Seed copiada': 'Seed copied', 'Editar esta imagen (img2img)': 'Edit this image (img2img)', 'Crear un video desde esta imagen': 'Create a video from this image', 'Fijar seed': 'Lock seed', 'Usar esta seed en Generar': 'Use this seed in Generate', 'Seed fijada: {0}': 'Seed locked: {0}',
   'Refinar {0} → {1}': 'Refine {0} → {1}', 'Arreglar caras y manos': 'Fix faces and hands', 'Variación (cambio {0})': 'Variation (change {0})',
 
