@@ -235,6 +235,7 @@ const DEFAULTS = {
   baseDenoise: 0.45, baseMode: 'edit', baseSize: 'image', baseFit: 1,
   poseWeight: 0.9, ipaOn: true, ipaWeight: 0.7, // Referencia (ControlNet unit strength / IP-Adapter)
   cnType: 'pose', cnSketch: false, // Referencia: CN_TYPES key; lineart only: the image is the user's own sketch
+  cnRegional: false, // Maniquí 3D from Escena 3D: add the anima_regional unit (one flat colour per person)
   ...VID_DEFAULTS(),
 };
 /**
@@ -575,12 +576,14 @@ async function loadServer() {
       S.adExtraModels = ((ad && ad.ad_model) || []).filter((m) => !known.has(m) && !/^mediapipe|^(face|hand|person)_yolov8s|^yolov8x-world/i.test(m));
     }
     await loadControlNet(scripts);
+    S.bank = await api('/studio/api/pose-bank').catch(() => null) || { available: false, items: [] }; // Referencia -> banco
     // After a video job the server stays on the Wan checkpoint. The image side keeps working with the
     // last image model the user picked (re-loaded by ensureImageModel() before the next image job).
     const srv = opts.sd_model_checkpoint || '';
     const remembered = store.get('studio.imageModel', '');
     S.model = !isVideoModel(srv) ? srv : (imgModels.find((m) => m.title === remembered) || imgModels[0] || {}).title || srv;
     if (!isVideoModel(S.model)) store.set('studio.imageModel', S.model);
+    cnPick(); // ControlNet models depend on the active checkpoint's architecture
     const vae = resolveVae(S.st.vae);
     if (!vae) toast('VAE guardado no encontrado: ' + S.st.vae + '. Usando Automático.', 'err');
     // a saved VAE from another domain (e.g. SDXL VAE while the active model is Anima) silently resets
@@ -654,6 +657,7 @@ async function setCheckpoint(title) {
     const prev = S.model;
     S.model = r.title; store.set('studio.imageModel', r.title);
     swapVaeDomain(prev); refillVaeSelect();
+    cnPick(); syncUI(); // Referencia models follow the architecture (Anima LLLite vs SDXL ControlNet)
     const miss = missingText();
     if (miss) toast(miss, 'err'); else toast('Modelo listo: ' + shortName(title), 'ok');
   } catch (e) { toast('Error al cambiar modelo: ' + e.message, 'err'); return false; }
@@ -1440,7 +1444,7 @@ function commonPayload(st) {
 function baseSize(st) {
   if (!S.base || st.baseSize !== 'image') return [st.width, st.height];
   const k = Math.sqrt((1024 * 1024) / (S.base.w * S.base.h));
-  return [r8(S.base.w * k), r8(S.base.h * k)];
+  return [rSize(S.base.w * k), rSize(S.base.h * k)];
 }
 /**
  * Control types of the "Referencia" block. Each one = preprocessor (module) + model kind (S.cn key).
@@ -1460,7 +1464,21 @@ const CN_TYPES = {
     tip: 'Bocetos o line art. Más fiel que Profundidad; desde 0.7 copia también la ropa y los globos de texto.' },
   canny: { module: 'canny', weight: 0.6, end: 0.9, label: 'Bordes', what: 'los bordes de esta imagen',
     tip: 'Calco casi total (ropa, accesorios, texto). Para fondos u objetos, o para recolorear una imagen.' },
+  // Anima only: the image already is the control map (shaded mannequins, one colour per person, complementary
+  // outline, black bg) from the pose bank or "Escena 3D", so no preprocessor runs. Round 3 (ANIMA_SKILLS §21):
+  // 1.0 / end 1.0 places the second body better than lineart; the camera comes from the map, not the prompt.
+  '3d': { module: 'None', weight: 1, end: 1, label: 'Maniquí 3D', what: 'la pose y la cámara de este maniquí',
+    tip: 'Solo Anima. Mapa de maniquíes 3D (Banco o Escena 3D). La cámara la manda el mapa: pedir otro ángulo en el prompt no sirve.' },
 };
+/**
+ * Control map that goes as-is (module 'None'): the '3d' type, and Anima lineart, whose detected map is turned into
+ * black lines on white in detectControl() because the Anima LLLite wants it that way (ANIMA_SKILLS §21, round 1-2).
+ */
+function cnDirect(st = S.st) { return cnModule(st) === 'None' || (ckptArch() === 'anima' && cnType(st) === 'lineart'); }
+/** Cache key of S.pose.maps: the same preprocessor gives a different map for Anima (inverted lineart). */
+function mapKey(st = S.st) { return cnModule(st) + (ckptArch() === 'anima' ? '@anima' : ''); }
+/** Image size step: Anima LLLite skips itself silently unless width and height are multiples of 16. */
+function rSize(n) { return ckptArch() === 'anima' ? Math.max(256, Math.round(n / 16) * 16) : r8(n); }
 /**
  * Tile unit for "Refinar": lets the pass use more denoise without moving faces or composition.
  * Round 2026-12-06: at 0.55 faces/composition stay identical to the source and lines/hair get slightly
@@ -1487,10 +1505,10 @@ function poseRoute(st = S.st) {
 }
 /** True when the job goes to /img2img (base image set and not replaced by the IP-Adapter route). */
 function usesImg2img(st = S.st) { return !!S.base && poseRoute(st) !== 'char'; }
-/** txt2img size for pose routes: pose image aspect at ~1 MP (SDXL native), multiple of 8. */
+/** txt2img size for pose routes: pose image aspect at ~1 MP, multiple of 8 (16 on Anima, see rSize). */
 function poseSize() {
   const k = Math.sqrt((1024 * 1024) / (S.pose.w * S.pose.h));
-  return [r8(S.pose.w * k), r8(S.pose.h * k)];
+  return [rSize(S.pose.w * k), rSize(S.pose.h * k)];
 }
 /**
  * ControlNet units for alwayson_scripts.ControlNet.args (parsed server-side by
@@ -1503,13 +1521,21 @@ function cnUnits(st, route) {
   if (route === 'none') return [];
   // save_detected_map:false keeps the control map out of the response images (collectTxt2img counts on that).
   const type = cnType(st);
-  // Map edited in "Editar mapa": it already is the control map, so the preprocessor is skipped (module 'None').
-  const edited = S.pose.maps?.[cnModule(st)]?.edited;
+  // Map edited in "Editar mapa", or a direct map (cnDirect: '3d', Anima lineart): it already is the control map,
+  // so the preprocessor is skipped (module 'None').
+  const m = S.pose.maps?.[mapKey(st)];
+  const ready = m?.edited || (cnDirect(st) ? m?.map : null);
   const units = [{
-    enabled: true, module: edited ? 'None' : cnModule(st), model: S.cn[type], image: edited || S.pose.dataURL, weight: st.poseWeight,
+    enabled: true, module: ready ? 'None' : cnModule(st), model: S.cn[type], image: ready || S.pose.dataURL, weight: st.poseWeight,
     guidance_start: 0, guidance_end: CN_TYPES[type].end,
     resize_mode: 'Crop and Resize', pixel_perfect: true, control_mode: 'Balanced', save_detected_map: false,
   }];
+  // Escena 3D maps carry a regional map (flat colour per person): optional second LLLite unit. toyxyz pairs it with
+  // the 3D pose adapter ending the regional one at 30 % of the steps.
+  if (type === '3d' && st.cnRegional && S.pose.regional && S.cn.regional) units.push({
+    enabled: true, module: 'None', model: S.cn.regional, image: S.pose.regional, weight: 0.8, guidance_start: 0, guidance_end: 0.3,
+    resize_mode: 'Crop and Resize', pixel_perfect: true, control_mode: 'Balanced', save_detected_map: false,
+  });
   if (route === 'char') units.push({
     enabled: true, module: 'CLIP-ViT-H (IPAdapter)', model: S.cn.ipa, image: S.base.dataURL, weight: st.ipaWeight,
     resize_mode: 'Crop and Resize', control_mode: 'Balanced', save_detected_map: false,
@@ -1540,7 +1566,7 @@ function txt2imgPayload(st, route = 'none') {
   return p;
 }
 
-function generate() {
+async function generate() {
   if (!S.apiOk) { toast('Sin conexión con la API de reForge.', 'err'); return; }
   if (!S.st.prompt.trim() && !S.base && !S.pose) { toast('Escribe un prompt primero.', 'err'); $('#prompt').focus(); return; }
   if (S.pose && !S.cn[cnType()]) { toast(`Falta el modelo ControlNet de "${CN_TYPES[cnType()].label}": ejecuta descargar_pose.bat y reinicia.`, 'err'); return; }
@@ -1553,20 +1579,38 @@ function generate() {
   if (usesImg2img(st)) {
     const [w, h] = baseSize(st); const payload = img2imgPayload(st, route);
     const title = (route !== 'none' ? '[pose] ' : '') + (st.prompt || 'Imagen base');
-    enqueue({ kind: 'img2img', title, count: st.count, ar: w / h, st: { ...st, width: w, height: h, pose: route !== 'none' }, payload, exec: (o) => api('/sdapi/v1/img2img', { ...payload, ...o }) });
+    const ref3d = route !== 'none' ? await ref3dSnapshot(st) : null;
+    enqueue({ kind: 'img2img', title, count: st.count, ar: w / h, st: { ...st, width: w, height: h, pose: route !== 'none' }, ref3d, payload, exec: (o) => api('/sdapi/v1/img2img', { ...payload, ...o }) });
     return;
   }
   if (route !== 'none') {
     // Payload is built now: S.pose / S.base may change while the job waits in the queue.
     [st.width, st.height] = poseSize(); const payload = txt2imgPayload(st, route);
     const title = (route === 'char' ? '[personaje+pose] ' : '[pose] ') + (st.prompt || 'Pose de referencia');
-    enqueue({ kind: 'txt2img', title, count: st.count, ar: st.width / st.height, st: { ...st, pose: true }, payload, exec: (o) => api('/sdapi/v1/txt2img', { ...payload, ...o }) });
+    const ref3d = await ref3dSnapshot(st);
+    enqueue({ kind: 'txt2img', title, count: st.count, ar: st.width / st.height, st: { ...st, pose: true }, ref3d, payload, exec: (o) => api('/sdapi/v1/txt2img', { ...payload, ...o }) });
     return;
   }
   enqueue({
     kind: 'txt2img', title: st.prompt, count: st.count, ar: st.width / st.height, st,
     exec: (o) => api('/sdapi/v1/txt2img', { ...txt2imgPayload(st), ...o }),
   });
+}
+
+/**
+ * Maniquí 3D reference of a job, kept on its history records so "Reusar parámetros" and Editar zona → "Mantener pose"
+ * can bring it back (records do not store params-only references). Only the '3d' type: its maps are small
+ * (~100-300 KB); photo references (pose, depth) can weigh MBs and are not kept.
+ * Blobs, not data URLs: IndexedDB stores them as-is, and they stay out of params (saveConfig serializes params).
+ * @param {object} st  settings snapshot of the job
+ * @returns {Promise<object|null>} { map: Blob (the map actually sent), regional: Blob|null, scene, src, weight, cnRegional }
+ */
+async function ref3dSnapshot(st) {
+  if (!S.pose || cnType(st) !== '3d') return null;
+  const m = S.pose.maps?.[mapKey(st)];
+  const map = m?.edited || m?.map || S.pose.dataURL;
+  const regional = st.cnRegional && S.pose.regional ? await dataURLToBlob(S.pose.regional) : null;
+  return { map: await dataURLToBlob(map), regional, scene: S.pose.scene3d || null, src: S.pose.src || '', weight: st.poseWeight, cnRegional: !!st.cnRegional };
 }
 
 function enqueue(job) {
@@ -1700,7 +1744,7 @@ async function collectTxt2img(job, res) {
     const blob = await dataURLToBlob(toDataURL(imgs[i]));
     const { w, h } = await imgSize(blob);
     const st = { ...job.st, seed: seeds[i] ?? job.st.seed };
-    const r = { id: uid(), created: Date.now() + i, kind: job.kind, blob, w, h, seed: seeds[i] ?? -1, model: S.model, vae: job.st.vae || 'Automatic', infotext: texts[i] || '', params: st, parent: job.parent || null, fav: false };
+    const r = { id: uid(), created: Date.now() + i, kind: job.kind, blob, w, h, seed: seeds[i] ?? -1, model: S.model, vae: job.st.vae || 'Automatic', infotext: texts[i] || '', params: st, parent: job.parent || null, fav: false, ref3d: job.ref3d || null };
     await DB.put(r); out.push(r);
   }
   // Forge Couple interrupts the job on error and the API still answers 200.
@@ -1898,6 +1942,9 @@ async function openZoneEditor(r, mode = 'edit') {
   const st = { ...DEFAULTS, ...(r.params || {}) };
   if (!(await zoneLoadImage(r))) return;
   $('#zone-loras').checked = false;
+  ZONE.poseMap = await zonePoseMap(r);
+  $('#zone-pose-row').hidden = !ZONE.poseMap;
+  $('#zone-pose').checked = false;
   $('#zone-neg').value = zoneNegative(st, false);
   fillAddFields(st);
   setZoneMode(mode);
@@ -2049,8 +2096,27 @@ function zoneMask() {
 function zoneRenderSize(box, pad) {
   const bw = box.w + pad * 2, bh = box.h + pad * 2;
   const k = Math.sqrt((1024 * 1024) / (bw * bh));
-  const clamp = (n) => Math.min(1536, Math.max(512, r8(n)));
+  // rSize: multiple of 16 on Anima, or a LLLite unit (zone "Mantener pose") skips itself silently.
+  const clamp = (n) => Math.min(1536, Math.max(512, rSize(n)));
   return [clamp(bw * k), clamp(bh * k)];
+}
+
+/**
+ * 3D map that can hold the pose of a zone edit on record r, or null. First the record's own map (r.ref3d, see
+ * ref3dSnapshot); older records have none, so then the active Referencia's map: only with the '3d' type
+ * (Banco / Escena 3D) and the same aspect as the image (otherwise the map is not this image's pose). Anima only.
+ * Test 2026-12-13 (guia_prompts_imagenes §14): a large zone at 0.9 lost the jumping legs; with the same map as an
+ * LLLite unit the pose came back. Forge crops the control map to the inpaint area itself, so the whole map goes.
+ * @param {object} r  source history record
+ * @returns {Promise<string|null>} data URL of the map
+ */
+async function zonePoseMap(r) {
+  if (ckptArch() !== 'anima' || !S.cn['3d']) return null;
+  if (r.ref3d?.map) return blobToDataURL(r.ref3d.map); // the image's own map (saved since 2026-12-13)
+  if (!S.pose || cnType() !== '3d') return null;
+  if (Math.abs(S.pose.w / S.pose.h - r.w / r.h) > 0.02) return null;
+  const m = S.pose.maps?.[mapKey()];
+  return m?.edited || m?.map || S.pose.dataURL;
 }
 
 /**
@@ -2062,7 +2128,13 @@ function zoneRenderSize(box, pad) {
  */
 function zoneEditPayload(r, st, z) {
   const [w, h] = zoneRenderSize(z.box, z.padding);
+  // z.poseMap: "Mantener pose" -> the 3D map as one LLLite unit, like the txt2img that made the image (1.0 / end 1.0).
+  const cn = z.poseMap ? { alwayson_scripts: { ControlNet: { args: [{
+    enabled: true, module: 'None', model: S.cn['3d'], image: z.poseMap, weight: CN_TYPES['3d'].weight, guidance_start: 0,
+    guidance_end: CN_TYPES['3d'].end, resize_mode: 'Crop and Resize', pixel_perfect: true, control_mode: 'Balanced', save_detected_map: false,
+  }] } } } : {};
   return {
+    ...cn,
     // Local prompt only: the full prompt here is what produced the "parasitic twin".
     prompt: [z.prompt, z.loras ? loraTags(st) : ''].filter(Boolean).join(' '),
     negative_prompt: z.negative,
@@ -2092,8 +2164,10 @@ async function applyZoneEdit() {
     src: await blobToDataURL(r.blob), mask: m.dataURL, box: m.box, prompt,
     negative: $('#zone-neg').value.trim(), loras: $('#zone-loras').checked,
     denoise: +$('#zone-denoise').value, padding: +$('#zone-pad').value, count: ZONE.count,
+    poseMap: $('#zone-pose').checked ? ZONE.poseMap : null,
   });
-  const job = { kind: 'zone', title: 'Zona: ' + prompt, count: ZONE.count, ar: r.w / r.h, st: { ...st, width: r.w, height: r.h }, parent: r.id,
+  // ref3d: the edited image keeps the source's 3D map, so chained edits can still hold the pose.
+  const job = { kind: 'zone', title: 'Zona: ' + prompt, count: ZONE.count, ar: r.w / r.h, st: { ...st, width: r.w, height: r.h }, parent: r.id, ref3d: r.ref3d || null,
     exec: () => api('/sdapi/v1/img2img', payload) };
   $('#zone').hidden = true; closeLightbox(); showView('generate');
   enqueue(job);
@@ -2252,7 +2326,8 @@ function bindLightbox() {
   $('#lb-reuse').onclick = async () => {
     const r = LB.list[LB.i]; closeLightbox();
     if (r.kind === 'video') { reuseVideoParams(r); return; }
-    await applySettings({ ...r.params, checkpoint: r.model, vae: r.vae }, true); showView('generate'); toast('Parámetros cargados.', 'ok');
+    await applySettings({ ...r.params, checkpoint: r.model, vae: r.vae }, true); showView('generate');
+    toast(await reuseRef3d(r) ? 'Parámetros y Referencia 3D cargados.' : 'Parámetros cargados.', 'ok');
   };
   $('#lb-prompt').onclick = () => {
     const r = LB.list[LB.i]; closeLightbox();
@@ -2272,6 +2347,22 @@ function bindLightbox() {
     try { await api('/studio/api/preview/checkpoint', { name, image: await blobToDataURL(r.blob) }); S.coverBust = Date.now(); S.previews?.checkpoint.add(name); renderModelCard(); renderModelsPage(); toast('Portada actualizada para ' + shortName(name), 'ok'); }
     catch (e) { toast('No se pudo guardar portada: ' + e.message, 'err'); }
   };
+}
+
+/**
+ * "Reusar parámetros", second half: puts the record's Maniquí 3D map back as the Referencia (type, strength, regional,
+ * scene for "Escena 3D"), like studioP3D.apply. Records without ref3d leave the active Referencia untouched.
+ * @returns {Promise<boolean>} true when a reference was restored
+ */
+async function reuseRef3d(r) {
+  const f = r.ref3d; if (!f?.map) return false;
+  S.st.cnType = '3d'; S.st.poseWeight = f.weight ?? CN_TYPES['3d'].weight; S.st.cnRegional = !!f.cnRegional; persist();
+  await setPose(f.map, 'Reusada: ' + (f.src || 'Referencia 3D'));
+  if (!S.pose) return false;
+  S.pose.scene3d = f.scene || null;
+  S.pose.regional = f.regional ? await blobToDataURL(f.regional) : null;
+  renderPose();
+  return true;
 }
 
 /* ======================================================================= compare */
@@ -3491,12 +3582,33 @@ async function loadControlNet(scripts) {
   S.cn = {};
   if (!S.hasCN) return;
   // update=true: rescan the folders, so "Refrescar" picks up models downloaded while running
-  const list = (await api('/controlnet/model_list?update=true').catch(() => ({}))).model_list || [];
-  const pick = (re) => list.find((m) => re.test(m)) || '';
-  S.cn = {
+  S.cnList = (await api('/controlnet/model_list?update=true').catch(() => ({}))).model_list || [];
+  cnPick();
+}
+/**
+ * Fills S.cn (model per Referencia type) for the active checkpoint's architecture, from S.cnList.
+ * Anima can only use its ControlNet-LLLite files (names contain "anima"; the SDXL noob-* / xinsir-* do not load
+ * on its DiT) and SDXL must skip them: before this, /depth/ picked "anima-lllite-depth-1" for SDXL because it
+ * sorts before "noob-depth". Anima: lineart -> any-test-like (the one that works, ANIMA_SKILLS §21), no
+ * canny / tile / IP-Adapter. Called on boot and after every checkpoint switch.
+ * @param {string} [arch]  ckptArch() of the active checkpoint
+ */
+function cnPick(arch = ckptArch()) {
+  const anima = arch === 'anima';
+  const pool = (S.cnList || []).filter((m) => /anima/i.test(m) === anima);
+  const pick = (...res) => { for (const re of res) { const m = pool.find((x) => re.test(x)); if (m) return m; } return ''; };
+  S.cn = anima ? {
+    pose: pick(/lllite-pose/i), depth: pick(/lllite-depth/i), lineart: pick(/any-test/i, /lllite-lineart/i),
+    canny: '', tile: '', ipa: '', '3d': pick(/3dpose_outline/i, /3dpose/i), regional: pick(/regional/i),
+  } : {
     pose: pick(/openpose/i), depth: pick(/depth/i), lineart: pick(/lineart/i), canny: pick(/canny/i), tile: pick(/tile/i),
-    ipa: list.find((m) => /ip-?adapter/i.test(m) && /sdxl/i.test(m)) || '',
+    ipa: pool.find((m) => /ip-?adapter/i.test(m) && /sdxl/i.test(m)) || '', '3d': '', regional: '',
   };
+  // A saved type the new architecture cannot run (e.g. '3d' after switching to SDXL) falls back to one it can.
+  if (S.st && !S.cn[cnType()]) {
+    const ok = Object.keys(CN_TYPES).find((k) => S.cn[k]);
+    if (ok) { S.st.cnType = ok; S.st.poseWeight = CN_TYPES[ok].weight; }
+  }
 }
 async function setPose(blob, src) {
   const [dataURL, size] = await Promise.all([blobToDataURL(blob), imgSize(blob)]);
@@ -3517,8 +3629,11 @@ async function setPose(blob, src) {
  * @param {string} [module]  preprocessor; default: the current type's (cnModule)
  */
 async function detectControl(pose, module = cnModule()) {
-  if (pose.maps[module]) { if (S.pose === pose) renderPose(); return; }
-  const m = pose.maps[module] = { map: null, err: '' };
+  const key = mapKey();
+  if (pose.maps[key]) { if (S.pose === pose) renderPose(); return; }
+  const m = pose.maps[key] = { map: null, err: '' };
+  // '3d': the reference already is the control map.
+  if (module === 'None') { m.map = pose.dataURL; if (S.pose === pose) renderPose(); return; }
   if (S.pose === pose) renderPose();
   try {
     const r = await api('/controlnet/detect', { controlnet_module: module, controlnet_input_images: [pose.dataURL], controlnet_processor_res: 512 });
@@ -3526,8 +3641,19 @@ async function detectControl(pose, module = cnModule()) {
     if (!m.map) m.err = 'no se pudo detectar';
     // Only pose preprocessors report people; 0 = the skeleton is empty.
     if (r.poses?.[0]?.people?.length === 0) m.err = 'no se detectó a nadie';
+    // Anima lineart (any-test-like): black lines on white. The raw white-on-black map broke anatomy (round 1).
+    // Both lineart_anime and the "Es mi boceto" invert module give white on black, so both get inverted.
+    if (m.map && key.endsWith('@anima') && cnType() === 'lineart') m.map = await invertMap(m.map);
   } catch (e) { m.err = 'no se pudo detectar'; }
   if (S.pose === pose) renderPose();
+}
+/** Negative of a map image (white-on-black lines -> black-on-white). @returns {Promise<string>} PNG data URL */
+async function invertMap(src) {
+  const img = await loadImg(src);
+  if (!img) return src;
+  const c = Object.assign(document.createElement('canvas'), { width: img.naturalWidth, height: img.naturalHeight });
+  const ctx = c.getContext('2d'); ctx.filter = 'invert(1)'; ctx.drawImage(img, 0, 0);
+  return c.toDataURL('image/png');
 }
 function clearPose() { if (S.pose?.url) URL.revokeObjectURL(S.pose.url); S.pose = null; syncUI(); setStatus(); }
 function renderPose() {
@@ -3535,7 +3661,9 @@ function renderPose() {
   const any = Object.keys(CN_TYPES).some((k) => S.cn[k]), ok = S.hasCN && !!S.cn[type];
   const miss = $('#pose-missing');
   miss.hidden = ok || !S.apiOk;
-  miss.textContent = !S.hasCN ? 'ControlNet no está activo en el servidor.' : `Falta el modelo de "${t.label}": ejecuta descargar_pose.bat y reinicia el servidor.`;
+  miss.textContent = !S.hasCN ? 'ControlNet no está activo en el servidor.'
+    : ckptArch() === 'anima' ? `"${t.label}" no tiene modelo LLLite para Anima en models/ControlNet (ver docs/DEPENDENCIAS_EXTENSIONES.md).`
+    : `Falta el modelo de "${t.label}": ejecuta descargar_pose.bat y reinicia el servidor.`;
   $('#pose-block').classList.toggle('disabled', !(S.hasCN && any) && S.apiOk);
   $$('#cn-type .chip').forEach((c) => {
     c.classList.toggle('active', c.dataset.v === type);
@@ -3545,9 +3673,14 @@ function renderPose() {
   $('#cn-sketch-row').hidden = !t.sketch;
   $('#cn-sketch').checked = !!st.cnSketch;
   $('#pose-drop').hidden = !!p; $('#pose-pick').hidden = !!p; $('#pose-set').hidden = !p;
+  $('#pose-bank-btn').hidden = !!p || !poseBankOffered();
+  $('#pose-3d-btn').hidden = !!p || !scene3dOffered();
+  $('#pose-3d-edit').hidden = !p?.scene3d || !scene3dOffered();
+  $('#cn-regional-row').hidden = !(p?.regional && type === '3d' && S.cn.regional);
+  $('#cn-regional').checked = !!st.cnRegional;
   if (!p) return;
   if ($('#pose-img').getAttribute('src') !== p.url) $('#pose-img').src = p.url;
-  const m = p.maps[cnModule(st)] || { map: null, err: '' };
+  const m = p.maps[mapKey(st)] || { map: null, err: '' };
   const mi = $('#pose-map-img'), showMap = !!m.map && !m.err, shown = m.edited || m.map;
   mi.hidden = !showMap; if (showMap && mi.getAttribute('src') !== shown) mi.src = shown;
   $('#pose-map-badge').hidden = !(showMap && m.edited);
@@ -3591,7 +3724,93 @@ function bindPose() {
   $('#pose-map-reset').onclick = restoreMap;
   $('#ipa-on').onchange = (e) => { S.st.ipaOn = e.target.checked; syncUI(); persist(); };
   bindMapEditor();
+  bindPoseBank();
+  $('#pose-3d-btn').onclick = () => openScene3d(null);
+  $('#pose-3d-edit').onclick = () => openScene3d(S.pose?.scene3d || null);
+  $('#cn-regional').onchange = (e) => { S.st.cnRegional = e.target.checked; syncUI(); persist(); };
 }
+
+/* ---------------------------------------------------------------- pose bank */
+/**
+ * "o elegir del banco de poses": grid of ready-made Maniquí 3D maps served by scripts/poses.py from a private
+ * folder (S.bank = {available, items: [{id, dir, persons, rating, size, acts}]}). Only offered on Anima with the
+ * 3D LLLite installed. Picking one sets it as the reference and switches the type to '3d' (weight 1, end 1).
+ */
+const PB = { dir: 'duo', act: '' };
+/** Generic tags left out of the act filter (they describe framing or posture, not the act). */
+const PB_SKIP_ACTS = new Set(['lying', 'spread legs', 'standing', 'sitting', 'kneeling', 'from side', 'from above', 'from below', 'arms up', 'pov', 'squatting', 'all fours', 'arms behind head', 'legs apart']);
+function poseBankOffered() { return !!S.bank?.available && ckptArch() === 'anima' && !!S.cn['3d']; }
+function openPoseBank() {
+  if (!poseBankOffered()) return;
+  $('#posebank').hidden = false;
+  renderPoseBank();
+}
+function renderPoseBank() {
+  const all = S.bank.items.filter((it) => (it.dir || (it.persons > 1 ? 'duo' : 'solo')) === PB.dir);
+  // act filter: acts present in this group, most frequent first
+  const freq = {};
+  all.forEach((it) => (it.acts || []).forEach((a) => { if (!PB_SKIP_ACTS.has(a)) freq[a] = (freq[a] || 0) + 1; }));
+  if (PB.act && !freq[PB.act]) PB.act = '';
+  const sel = $('#pb-act');
+  sel.innerHTML = '';
+  sel.append(new Option(`Todos los actos (${all.length})`, ''));
+  Object.entries(freq).sort((a, b) => b[1] - a[1]).forEach(([a, n]) => sel.append(new Option(`${a} (${n})`, a)));
+  sel.value = PB.act;
+  $$('#pb-persons .chip').forEach((c) => c.classList.toggle('active', c.dataset.v === PB.dir));
+  const list = PB.act ? all.filter((it) => (it.acts || []).includes(PB.act)) : all;
+  $('#pb-count').textContent = `${list.length} poses`;
+  const grid = $('#pb-grid'); grid.innerHTML = '';
+  list.forEach((it) => {
+    const acts = (it.acts || []).filter((a) => !PB_SKIP_ACTS.has(a)).join(', ') || (it.acts || []).join(', ');
+    const card = el('button', 'pb-card', `<img loading="lazy" alt="" src="/studio/api/pose-bank/${encodeURIComponent(it.id)}/thumb"><span>${esc(acts || it.id)}</span>`);
+    card.type = 'button'; card.title = `${it.id} · ${it.persons} pers. · ${(it.acts || []).join(', ')}`;
+    card.onclick = () => pickBankPose(it);
+    grid.append(card);
+  });
+}
+/** Loads the full map of a bank pose and makes it the reference with type '3d'. */
+async function pickBankPose(it) {
+  try {
+    const r = await fetch(`/studio/api/pose-bank/${encodeURIComponent(it.id)}/map`);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const blob = await r.blob();
+    $('#posebank').hidden = true;
+    if (cnType() !== '3d') { S.st.cnType = '3d'; S.st.poseWeight = CN_TYPES['3d'].weight; persist(); }
+    await setPose(blob, `Banco: ${it.id} (${(it.acts || []).filter((a) => !PB_SKIP_ACTS.has(a)).join(', ') || 'pose'})`);
+  } catch (e) { toast('No se pudo cargar la pose: ' + e.message, 'err'); }
+}
+function bindPoseBank() {
+  $('#pose-bank-btn').onclick = openPoseBank;
+  $$('#pb-persons .chip').forEach((c) => c.onclick = () => { PB.dir = c.dataset.v; renderPoseBank(); });
+  $('#pb-act').onchange = (e) => { PB.act = e.target.value; renderPoseBank(); };
+  $('#posebank').addEventListener('click', (e) => { if (e.target.id === 'posebank') e.target.hidden = true; });
+}
+
+/* ---------------------------------------------------------------- Escena 3D bridge (pose3d.js) */
+/** The 3D scene makes Maniquí 3D maps, so it is offered on Anima with the 3D LLLite installed. */
+function scene3dOffered() { return ckptArch() === 'anima' && !!S.cn['3d']; }
+/** Opens the Escena 3D editor (ES module pose3d.js sets window.P3D when loaded). */
+function openScene3d(scene) {
+  if (!window.P3D) { toast('La Escena 3D todavía está cargando; prueba de nuevo en un momento.', 'err'); return; }
+  window.P3D.open(scene);
+}
+/**
+ * API for pose3d.js. size(): framing for a new scene = current generation size. apply(): the photographed map becomes
+ * the Referencia (type '3d'); the scene JSON stays in S.pose.scene3d ("Escena 3D" reopens it) and the regional map in
+ * S.pose.regional (optional second unit, see cnUnits).
+ */
+window.studioP3D = {
+  size: () => [S.st.width || 832, S.st.height || 1216],
+  toast: (msg, kind) => toast(msg, kind),
+  async apply({ map, regional, scene }) {
+    if (cnType() !== '3d') { S.st.cnType = '3d'; S.st.poseWeight = CN_TYPES['3d'].weight; persist(); }
+    await setPose(map, 'Escena 3D');
+    if (!S.pose) return;
+    S.pose.scene3d = scene;
+    S.pose.regional = regional ? await blobToDataURL(regional) : null;
+    renderPose();
+  },
+};
 
 /* ---------------------------------------------------------------- reference map editor */
 /**
@@ -3603,7 +3822,8 @@ function bindPose() {
  */
 const CNED = {
   pose: null,      // S.pose entry being edited (ignored on apply if the reference changed)
-  module: '',      // preprocessor whose map is edited
+  module: '',      // S.pose.maps key (mapKey) whose map is edited
+  whiteBg: false,  // Anima lineart: erasing paints white
   tool: 'erase',   // 'erase' | 'tone'
   gray: 128,       // "Tono" value 0-255
   undo: [],        // ImageData snapshots (max CNED_UNDO)
@@ -3627,12 +3847,15 @@ async function mapEditorDraw(src) {
 }
 /** Opens the editor on the current type's map (the edited one, if any). */
 async function openMapEditor() {
-  const p = S.pose, module = cnModule(), m = p?.maps[module];
+  const p = S.pose, module = mapKey(), m = p?.maps[module];
   if (!m?.map) return;
-  Object.assign(CNED, { pose: p, module, undo: [], drag: null, changed: !!m.edited });
+  Object.assign(CNED, { pose: p, module, whiteBg: module.endsWith('@anima') && cnType() === 'lineart', undo: [], drag: null, changed: !!m.edited, crop: null, flipped: false });
   if (!(await mapEditorDraw(m.edited || m.map))) return;
-  $('#cnedit-ref-img').src = p.url;
+  $('#cnedit-ref-img').src = p.url; $('#cnedit-ref-img').style.transform = '';
   $('#cnedit-depth-tip').hidden = cnType() !== 'depth';
+  const is3d = cnType() === '3d';
+  $('#cnedit-3d-tip').hidden = !is3d; $('#cnedit-crop-tool').hidden = !is3d; $('#cnedit-crop').hidden = true;
+  if (!is3d && CNED.tool === 'crop') CNED.tool = 'erase';
   $('#cnedit').hidden = false;
   fitMapEditor();
 }
@@ -3653,21 +3876,55 @@ function mapEditorPoint(e) {
 }
 function mapEditorPushUndo() {
   const c = $('#cnedit-map');
-  CNED.undo.push({ data: c.getContext('2d').getImageData(0, 0, c.width, c.height), changed: CNED.changed });
+  CNED.undo.push({ data: c.getContext('2d').getImageData(0, 0, c.width, c.height), changed: CNED.changed, flipped: CNED.flipped });
   if (CNED.undo.length > CNED_UNDO) CNED.undo.shift();
 }
 function mapEditorStroke(ctx, a, b) {
   const c = ctx.canvas, g = CNED.gray;
-  ctx.strokeStyle = CNED.tool === 'erase' ? '#000' : `rgb(${g},${g},${g})`;
+  // Background is black on every map except Anima lineart (black lines on white, see detectControl).
+  ctx.strokeStyle = CNED.tool === 'erase' ? (CNED.whiteBg ? '#fff' : '#000') : `rgb(${g},${g},${g})`;
   // Slider is in screen pixels so the brush feels the same at any zoom.
   ctx.lineWidth = +$('#cnedit-size').value * (c.width / c.getBoundingClientRect().width);
   ctx.lineCap = ctx.lineJoin = 'round';
   ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
   CNED.changed = true;
 }
+/** "⇋ Espejar": mirrors the canvas (and the reference overlay) horizontally; undoable. */
+function mapEditorFlip() {
+  const c = $('#cnedit-map'), ctx = c.getContext('2d');
+  mapEditorPushUndo();
+  const tmp = Object.assign(document.createElement('canvas'), { width: c.width, height: c.height });
+  tmp.getContext('2d').drawImage(c, 0, 0);
+  ctx.save(); ctx.setTransform(-1, 0, 0, 1, c.width, 0); ctx.drawImage(tmp, 0, 0); ctx.restore();
+  CNED.flipped = !CNED.flipped; CNED.changed = true;
+  $('#cnedit-ref-img').style.transform = CNED.flipped ? 'scaleX(-1)' : '';
+  if (CNED.crop) { CNED.crop.x = c.width - CNED.crop.x - CNED.crop.w; mapEditorShowCrop(); }
+}
+/** Positions the crop rectangle overlay (map pixels -> % of the canvas). */
+function mapEditorShowCrop() {
+  const r = CNED.crop, c = $('#cnedit-map'), o = $('#cnedit-crop');
+  o.hidden = !r;
+  if (!r) return;
+  Object.assign(o.style, { left: (r.x / c.width * 100) + '%', top: (r.y / c.height * 100) + '%', width: (r.w / c.width * 100) + '%', height: (r.h / c.height * 100) + '%' });
+}
+/**
+ * Maniquí 3D + crop: the cropped map becomes the new reference (its aspect drives the image size in poseSize()),
+ * so closer framings keep the map and the generated image aligned. Tiny rectangles (< 64 px) are ignored.
+ */
+async function applyMapCrop() {
+  const r = CNED.crop, c = $('#cnedit-map');
+  const x = Math.round(r.x), y = Math.round(r.y), w = Math.round(r.w), h = Math.round(r.h);
+  $('#cnedit').hidden = true;
+  if (w < 64 || h < 64) { toast('Recorte demasiado chico.', 'err'); return; }
+  const out = Object.assign(document.createElement('canvas'), { width: w, height: h });
+  out.getContext('2d').drawImage(c, x, y, w, h, 0, 0, w, h);
+  const blob = await new Promise((res) => out.toBlob(res, 'image/png'));
+  await setPose(blob, 'Recorte · ' + (CNED.pose.src || ''));
+}
 function mapEditorSetGray(g) { CNED.gray = g; $('#cnedit-swatch').style.background = `rgb(${g},${g},${g})`; }
 /** Stores the edited map (or drops it if the canvas is back to the detected one) and closes. */
-function applyMapEdit() {
+async function applyMapEdit() {
+  if (CNED.crop && cnType() === '3d' && S.pose === CNED.pose) { await applyMapCrop(); return; }
   const m = CNED.pose?.maps[CNED.module];
   if (m) m.edited = CNED.changed ? $('#cnedit-map').toDataURL('image/png') : null;
   $('#cnedit').hidden = true;
@@ -3675,7 +3932,7 @@ function applyMapEdit() {
 }
 /** Pose block "Restaurar mapa": back to the detected map (the preprocessor runs again at generation). */
 function restoreMap() {
-  const m = S.pose?.maps[cnModule()];
+  const m = S.pose?.maps[mapKey()];
   if (m) { m.edited = null; renderPose(); }
 }
 function bindMapEditor() {
@@ -3690,33 +3947,49 @@ function bindMapEditor() {
       setTool('tone'); return;
     }
     c.setPointerCapture(e.pointerId);
+    if (CNED.tool === 'crop') { CNED.drag = p; CNED.crop = { x: p.x, y: p.y, w: 0, h: 0 }; mapEditorShowCrop(); return; }
     mapEditorPushUndo();
     CNED.drag = p; mapEditorStroke(ctx, p, p);
   });
   c.addEventListener('pointermove', (e) => {
     if (!CNED.drag) return;
-    const p = mapEditorPoint(e); mapEditorStroke(ctx, CNED.drag, p); CNED.drag = p;
+    const p = mapEditorPoint(e);
+    if (CNED.tool === 'crop') { // rectangle from the press point, clamped to the map
+      const a = CNED.drag, cx = (v, m) => Math.max(0, Math.min(m, v));
+      const x1 = cx(Math.min(a.x, p.x), c.width), y1 = cx(Math.min(a.y, p.y), c.height);
+      CNED.crop = { x: x1, y: y1, w: cx(Math.max(a.x, p.x), c.width) - x1, h: cx(Math.max(a.y, p.y), c.height) - y1 };
+      mapEditorShowCrop(); return;
+    }
+    mapEditorStroke(ctx, CNED.drag, p); CNED.drag = p;
   });
   const end = () => { CNED.drag = null; };
   c.addEventListener('pointerup', end); c.addEventListener('pointercancel', end);
-  $('#cnedit-undo').onclick = () => { const s = CNED.undo.pop(); if (s) { ctx.putImageData(s.data, 0, 0); CNED.changed = s.changed; } };
+  $('#cnedit-undo').onclick = () => {
+    const s = CNED.undo.pop(); if (!s) return;
+    ctx.putImageData(s.data, 0, 0); CNED.changed = s.changed;
+    CNED.flipped = !!s.flipped; $('#cnedit-ref-img').style.transform = CNED.flipped ? 'scaleX(-1)' : '';
+  };
   $('#cnedit-reset').onclick = async () => {
     const m = CNED.pose?.maps[CNED.module]; if (!m) return;
     mapEditorPushUndo();
-    if (await mapEditorDraw(m.map)) CNED.changed = false;
+    if (await mapEditorDraw(m.map)) Object.assign(CNED, { changed: false, flipped: false, crop: null });
+    $('#cnedit-ref-img').style.transform = ''; mapEditorShowCrop();
   };
   $('#cnedit-size').oninput = (e) => { $('#cnedit-size-o').textContent = e.target.value; };
   const setRef = (v) => { $('#cnedit-ref-o').textContent = v + '%'; $('#cnedit-ref-img').style.opacity = v / 100; };
   $('#cnedit-ref').oninput = (e) => setRef(e.target.value);
   setRef($('#cnedit-ref').value); mapEditorSetGray(CNED.gray);
   $('#cnedit-apply').onclick = applyMapEdit;
+  $('#cnedit-flip').onclick = mapEditorFlip;
   window.addEventListener('resize', fitMapEditor);
   document.addEventListener('keydown', (e) => {
     if ($('#cnedit').hidden) return;
     if (e.key === 'Escape') { e.stopImmediatePropagation(); $('#cnedit').hidden = true; return; }
     if (e.target.matches('input, textarea')) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); $('#cnedit-undo').click(); return; }
-    const t = { b: 'erase', t: 'tone' }[e.key.toLowerCase()];
+    const k = e.key.toLowerCase();
+    if (k === 'f') { mapEditorFlip(); return; }
+    const t = { b: 'erase', t: 'tone', c: cnType() === '3d' ? 'crop' : '' }[k];
     if (t) setTool(t);
   }, true); // capture: before the global Escape handler
 }
@@ -3778,6 +4051,7 @@ function bindGlobal() {
       if (!$('#lightbox').hidden) closeLightbox();
       else if (!$('#compare').hidden) $('#compare').hidden = true;
       else if (!$('#picker').hidden) { $('#picker').hidden = true; renderLoraChips(); }
+      else if (!$('#posebank').hidden) $('#posebank').hidden = true;
       else if (GSEL.on) setSelecting(false); // leave "Seleccionar" mode in Creaciones
     }
     if (!$('#lightbox').hidden && !e.target.matches('input, textarea')) {

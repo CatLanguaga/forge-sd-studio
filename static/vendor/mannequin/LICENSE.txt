@@ -1,0 +1,9 @@
+female.glb / male.glb
+
+Source: "Universal Base Characters" (Standard, free version) by Quaternius — https://quaternius.com
+        Superhero_Female_FullBody / Superhero_Male_FullBody (Godot - UE glTF).
+License: CC0 1.0 Universal (Public Domain Dedication) — https://creativecommons.org/publicdomain/zero/1.0/
+
+Changes for SD Studio: body mesh only (eyes, eyebrows and hair removed), attributes reduced to
+POSITION / NORMAL / JOINTS_0 / WEIGHTS_0, textures dropped (Studio paints one flat colour per person).
+Converted with a small script (gltf -> glb); the skeleton (UE Mannequin bone names) is untouched.
