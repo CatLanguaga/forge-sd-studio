@@ -1461,10 +1461,10 @@ def on_app_started(_demo, app: FastAPI):
         return {"ok": True, "before_mb": before, "after_mb": after, "freed_mb": freed}
 
     # Sub-modules with their own routes (drive: Google Drive; inbox: API images -> "Mis creaciones";
-    # poses: pose bank + saved 3D scenes for "Referencia").
+    # poses: pose bank + saved 3D scenes for "Referencia"; posecheck: Pose ✓/✗ of Maniquí 3D images).
     # Loaded here so their routes are registered before the static mount below.
     import importlib.util as _ilu
-    for _mod in ("drive", "inbox", "poses"):
+    for _mod in ("drive", "inbox", "poses", "posecheck"):
         try:
             _spec = _ilu.spec_from_file_location(f"sdstudio_{_mod}", os.path.join(EXT_DIR, "scripts", f"{_mod}.py"))
             if _spec and _spec.loader:

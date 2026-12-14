@@ -764,11 +764,14 @@
         <button class="ghost-btn sm" id="p3d-add-m" type="button" title="Agregar maniquí masculino">+ Hombre</button>
         <span class="p3d-sep"></span>
         <button class="chip active" data-p3d-mode="pose" type="button" title="Clic en una articulación (punto) y gira con el gizmo (P)">Posar</button>
+        <button class="chip" data-p3d-mode="reach" type="button" title="Arrastra una mano o un pie (punto naranja) y el brazo o la pierna lo siguen (I)">Alcanzar</button>
         <button class="chip" data-p3d-mode="move" type="button" title="Mueve al personaje elegido (M)">Mover</button>
         <button class="chip" data-p3d-mode="turn" type="button" title="Gira al personaje elegido (R)">Girar</button>
+        <button class="chip" data-p3d-mode="scale" type="button" title="Escala el objeto de utilería o la pieza elegida (S)">Escalar</button>
         <span class="p3d-sep"></span>
         <select id="p3d-aspect" title="Proporción de la imagen (= encuadre del mapa)"></select>
         <label class="zone-size">FOV <output id="p3d-fov-o">35</output><input type="range" id="p3d-fov" min="15" max="90" step="1" value="35"></label>
+        <label class="zone-size" title="Inclina la cámara (plano holandés): horizonte torcido = más dinamismo">Giro <output id="p3d-roll-o">0</output><input type="range" id="p3d-roll" min="-45" max="45" step="1" value="0"></label>
         <button class="ghost-btn sm" id="p3d-undo" type="button" title="Deshacer (Ctrl+Z)">Deshacer</button>
       </div>
       <button class="icon-btn" data-close type="button"><span data-icon="x"></span></button>
@@ -776,6 +779,7 @@
     <div class="p3d-body">
       <div class="p3d-stage" id="p3d-stage">
         <div class="p3d-frame" id="p3d-frame"><canvas id="p3d-canvas"></canvas><img id="p3d-preview" alt="" hidden>
+          <div class="p3d-thirds" id="p3d-thirds" hidden></div>
           <div class="p3d-orbit" id="p3d-orbit-grid" hidden></div></div>
         <div class="p3d-cams" role="toolbar">
           <span class="hint">Cámara</span>
@@ -786,6 +790,18 @@
           <button class="ghost-btn sm" data-p3d-cam="below" type="button">Abajo</button>
           <button class="ghost-btn sm" data-p3d-cam="top" type="button">Cenital</button>
           <button class="ghost-btn sm" data-p3d-cam="fit" type="button" title="Encuadra a todos">Encuadrar</button>
+          <span class="p3d-sep"></span>
+          <button class="ghost-btn sm" data-p3d-cam="q34l" type="button" title="Tres cuartos, 40° hacia la izquierda">¾ izq.</button>
+          <button class="ghost-btn sm" data-p3d-cam="q34r" type="button" title="Tres cuartos, 40° hacia la derecha">¾ der.</button>
+          <button class="ghost-btn sm" data-p3d-cam="worm" type="button" title="Contrapicado extremo: cámara casi en el piso mirando hacia arriba">Gusano</button>
+          <button class="ghost-btn sm" data-p3d-cam="pov" type="button" title="Desde los ojos del personaje elegido mirando al otro (primera persona)">POV</button>
+          <button class="ghost-btn sm" data-p3d-cam="shoulder" type="button" title="Por encima del hombro del personaje elegido mirando al otro">Hombro</button>
+          <select id="p3d-lens" title="Lente: cambia la perspectiva manteniendo el encuadre (24 mm deforma y acerca, 85 mm aplana)"></select>
+          <button class="ghost-btn sm" id="p3d-vary" type="button" title="8 tomas de la misma escena con ángulo, altura, giro y lente distintos para elegir una">Variar cámara</button>
+          <button class="chip" id="p3d-thirds-btn" type="button" title="Guía de tercios: ubica a los personajes fuera del centro (no sale en el mapa)">Tercios</button>
+          <select id="p3d-views" title="Vistas de cámara guardadas en esta escena"></select>
+          <button class="ghost-btn sm" id="p3d-view-save" type="button" title="Guarda la cámara actual (posición, lente y giro) como vista de esta escena">+ Vista</button>
+          <button class="ghost-btn sm danger" id="p3d-view-del" type="button" title="Borra la vista elegida">✕</button>
           <span class="hint">arrastrar = orbitar · rueda = zoom · clic derecho = desplazar</span>
         </div>
       </div>
@@ -799,17 +815,41 @@
           <select id="p3d-preset"></select>
           <div class="p3d-row">
             <button class="ghost-btn sm" id="p3d-mirror-pose" type="button" title="Intercambia izquierda y derecha de la pose">⇋ Espejar pose</button>
+            <button class="ghost-btn sm" id="p3d-naturalize" type="button" title="Rompe la simetría: desfasa izquierda y derecha, ladea la cabeza y hace contrapposto. Cada clic da otra variante de la misma pose">Naturalizar</button><output class="hint" id="p3d-nat-o"></output>
             <button class="ghost-btn sm" id="p3d-reset-pose" type="button">Pose inicial</button>
+            <button class="ghost-btn sm" id="p3d-pose-save" type="button" title="Guarda la pose de este personaje (con manos) en &quot;Mías&quot; del menú de poses">Guardar pose</button>
+            <button class="ghost-btn sm" id="p3d-pose-del" type="button" title="Borra una pose de &quot;Mías&quot;">Borrar pose</button>
             <button class="ghost-btn sm danger" id="p3d-remove" type="button">Quitar</button>
+          </div>
+          <div class="p3d-row p3d-hands" title="Dedos del maniquí: salen en el mapa (el adaptador 3D se entrenó con dedos)">
+            <label>Mano izq. <select id="p3d-hand-l"></select></label><input type="range" id="p3d-hand-l-k" min="0" max="1" step="0.05" title="Cerrar: 0 = abierta, 1 = el preset">
+            <label>Mano der. <select id="p3d-hand-r"></select></label><input type="range" id="p3d-hand-r-k" min="0" max="1" step="0.05" title="Cerrar: 0 = abierta, 1 = el preset">
           </div>
           <label class="p3d-slider">Altura <output id="p3d-height-o"></output><input type="range" id="p3d-height" min="0.8" max="1.2" step="0.01"></label>
           <label class="p3d-slider">Caderas y muslos <output id="p3d-hips-o"></output><input type="range" id="p3d-hips" min="0.9" max="1.5" step="0.01"></label>
+          <label class="p3d-slider" title="Tamaño de la cabeza (más grande = proporción anime)">Cabeza <output id="p3d-head-o"></output><input type="range" id="p3d-head" min="0.85" max="1.3" step="0.01"></label>
+          <label class="p3d-slider">Hombros <output id="p3d-shoulders-o"></output><input type="range" id="p3d-shoulders" min="0.7" max="1.4" step="0.01"></label>
+          <label class="p3d-slider">Piernas <output id="p3d-legs-o"></output><input type="range" id="p3d-legs" min="0.9" max="1.15" step="0.01"></label>
+          <div class="field-head"><span>Piezas</span></div>
+          <div class="p3d-row"><select id="p3d-part-add"></select></div>
+          <div id="p3d-parts" class="p3d-row"></div>
+          <div id="p3d-part-panel" class="p3d-section" hidden>
+            <div class="p3d-row"><span class="hint">Pegada a</span><select id="p3d-part-bone" title="Hueso que la mueve al posar"></select></div>
+            <div class="p3d-row"><label class="check" title="Apagado: queda como guía translúcida y no sale en el mapa (nómbrala en el prompt)"><input type="checkbox" id="p3d-part-map"> Sale en el mapa</label><button class="ghost-btn sm danger" id="p3d-part-del" type="button">Quitar pieza</button></div>
+            <div id="p3d-part-params" class="p3d-section"></div>
+          </div>
+          <p class="tip">Siguen la pose del hueso al que están pegadas y salen en el mapa con el color de su personaje. Clic en una (en Mover, Girar o Escalar) para elegirla.</p>
         </div>
         <div class="p3d-section" id="p3d-bone-panel" hidden>
           <div class="field-head"><span id="p3d-bone-name">Articulación</span><button class="link-btn" id="p3d-bone-reset" type="button">reiniciar</button></div>
           <label class="p3d-slider" title="+ = hacia adelante (el codo se dobla con +, la rodilla con −)">Doblar <output id="p3d-rx-o"></output><input type="range" id="p3d-rx" min="-180" max="180" step="1"></label>
           <label class="p3d-slider">Torcer <output id="p3d-ry-o"></output><input type="range" id="p3d-ry" min="-180" max="180" step="1"></label>
           <label class="p3d-slider" title="+ = alejar del cuerpo (brazo arriba/afuera, pierna afuera)">Separar <output id="p3d-rz-o"></output><input type="range" id="p3d-rz" min="-180" max="180" step="1"></label>
+        </div>
+        <div class="p3d-section">
+          <div class="field-head"><span>Utilería</span></div>
+          <div class="p3d-row"><select id="p3d-prop-add"></select><button class="ghost-btn sm danger" id="p3d-prop-del" type="button" disabled>Quitar objeto</button></div>
+          <p class="tip">Objetos para apoyar y ubicar cuerpos. No salen en el mapa: nómbralos en el prompt. Clic en uno (en Mover, Girar o Escalar) para elegirlo.</p>
         </div>
         <div class="p3d-section">
           <div class="field-head"><span>Escenas guardadas</span></div>
@@ -820,6 +860,7 @@
         <div class="p3d-row p3d-final">
           <button class="ghost-btn" id="p3d-preview-btn" type="button" title="Muestra el mapa tal como lo recibe el modelo">Ver mapa</button>
           <button class="ghost-btn" id="p3d-orbit" type="button" title="Fotografía la escena desde 8 ángulos alrededor (misma altura y distancia) para elegir uno">8 ángulos</button>
+          <button class="ghost-btn" id="p3d-export" type="button" title="Descarga el mapa, el regional, la profundidad, una máscara por personaje y el OpenPose (PNG + JSON) para otros ControlNet">Exportar</button>
           <button class="primary-btn" id="p3d-use" type="button">Usar este mapa</button>
         </div>
       </div>

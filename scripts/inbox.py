@@ -13,7 +13,8 @@ afuera. Este modulo cierra ese hueco en dos partes:
 2. ``register(app)``: rutas que Studio usa para importarlas y luego borrarlas:
      GET  /studio/api/inbox              -> [{name, created, size}] (mas viejas primero)
      GET  /studio/api/inbox/file?name=   -> bytes del PNG
-     POST /studio/api/inbox/ack          -> {"names": [...]} borra esos archivos
+     GET  /studio/api/inbox/ref3d?name=  -> mapa Maniqui 3D del job (si lo tuvo), ver _ref3d_from_job
+     POST /studio/api/inbox/ack          -> {"names": [...]} borra esos archivos (y su .ref3d.json)
 
 Studio tambien genera por la API, asi que sus propias imagenes caen aca; el importador del
 front las descarta comparando el infotext con lo que ya tiene en IndexedDB.
@@ -67,6 +68,66 @@ def _save_png(image, infotext: str) -> str:
     return name
 
 
+def _img_dataurl(img):
+    """Imagen de una unidad ControlNet -> data URL PNG.
+
+    @param img: lo que trae la unidad: data URL o base64 crudo (API), dict ``{"image": ...}``
+        (formato viejo de Gradio), ``numpy.ndarray`` o ``PIL.Image``.
+    @return: ``data:image/png;base64,...`` o ``None`` si no hay imagen o no se reconoce.
+    """
+    import base64
+    import io
+
+    if isinstance(img, dict):
+        img = img.get("image")
+    if img is None:
+        return None
+    if isinstance(img, str):
+        return img if img.startswith("data:") else "data:image/png;base64," + img
+    try:
+        from PIL import Image
+        if not isinstance(img, Image.Image):
+            img = Image.fromarray(img)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    except Exception:
+        return None
+
+
+def _ref3d_from_job(p):
+    """Mapa Maniqui 3D de un job de API, para que "Reusar parametros" de Studio lo recupere.
+
+    Busca en los argumentos del script ControlNet la unidad activa con modelo ``*3dpose*``
+    (anima_3dpose_outline_7000) y, si hay, la ``*regional*`` (anima_regional_4335).
+    Las unidades llegan como dict (API) o ``ControlNetUnit``.
+
+    @param p: StableDiffusionProcessing del job.
+    @return: ``{"map", "regional", "weight"}`` (data URLs) o ``None`` si el job no uso mapa 3D.
+        La escena 3D (JSON) no viaja por la API, asi que no se guarda.
+    """
+    runner = getattr(p, "scripts", None)
+    units = []
+    for s in getattr(runner, "alwayson_scripts", None) or []:
+        try:
+            if (s.title() or "").lower() == "controlnet":
+                units = list(p.script_args[s.args_from:s.args_to])
+                break
+        except Exception:
+            continue
+    g = lambda u, k: u.get(k) if isinstance(u, dict) else getattr(u, k, None)
+    on = [u for u in units if g(u, "enabled")]
+    pose = next((u for u in on if "3dpose" in str(g(u, "model") or "").lower()), None)
+    if pose is None:
+        return None
+    m = _img_dataurl(g(pose, "image"))
+    if not m:
+        return None
+    reg = next((u for u in on if "regional" in str(g(u, "model") or "").lower()), None)
+    return {"map": m, "regional": _img_dataurl(g(reg, "image")) if reg is not None else None,
+            "weight": float(g(pose, "weight") or 1.0)}
+
+
 def capture(p, processed) -> int:
     """Copia al inbox las imagenes de un job de API.
 
@@ -84,10 +145,21 @@ def capture(p, processed) -> int:
     texts = list(getattr(processed, "infotexts", None) or [])
     first = int(getattr(processed, "index_of_first_image", 0) or 0)
     saved = 0
+    try:
+        ref3d = _ref3d_from_job(p)
+    except Exception as exc:  # el mapa es un extra: nunca perder la imagen por esto
+        print(f"[sd-studio] inbox: no se pudo leer el mapa 3D del job: {exc}", flush=True)
+        ref3d = None
     for i in range(first, len(images)):
         try:
-            _save_png(images[i], texts[i] if i < len(texts) else "")
+            name = _save_png(images[i], texts[i] if i < len(texts) else "")
             saved += 1
+            if ref3d:
+                import json
+                side = os.path.join(INBOX_DIR, name[:-4] + ".ref3d.json")
+                with open(side + ".tmp", "w", encoding="utf-8") as f:
+                    json.dump(ref3d, f)
+                os.replace(side + ".tmp", side)
         except Exception as exc:  # nunca romper la generacion por esto
             print(f"[sd-studio] inbox: no se pudo guardar imagen {i}: {exc}", flush=True)
     return saved
@@ -132,7 +204,7 @@ def _safe_path(name: str) -> str:
 def _list() -> list[dict]:
     """Archivos PNG pendientes del inbox, mas viejos primero.
 
-    @return: ``[{"name", "created" (epoch ms, mtime), "size"}]``.
+    @return: ``[{"name", "created" (epoch ms, mtime), "size", "ref3d" (trae mapa 3D)}]``.
     """
     if not os.path.isdir(INBOX_DIR):
         return []
@@ -140,7 +212,8 @@ def _list() -> list[dict]:
     for e in os.scandir(INBOX_DIR):
         if e.is_file() and e.name.endswith(".png"):
             st = e.stat()
-            out.append({"name": e.name, "created": int(st.st_mtime * 1000), "size": st.st_size})
+            out.append({"name": e.name, "created": int(st.st_mtime * 1000), "size": st.st_size,
+                        "ref3d": os.path.isfile(e.path[:-4] + ".ref3d.json")})
     out.sort(key=lambda x: x["created"])
     return out
 
@@ -195,15 +268,31 @@ def register(app) -> None:
             raise HTTPException(404, "no existe")
         return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-store"})
 
+    @app.get("/studio/api/inbox/ref3d")
+    async def inbox_ref3d(name: str):
+        """Mapa Maniqui 3D guardado junto a un PNG del inbox (``<png>.ref3d.json``)."""
+        try:
+            path = _safe_path(name)[:-4] + ".ref3d.json"
+        except ValueError:
+            raise HTTPException(400, "nombre invalido")
+        if not os.path.isfile(path):
+            raise HTTPException(404, "no existe")
+        return FileResponse(path, media_type="application/json", headers={"Cache-Control": "no-store"})
+
     @app.post("/studio/api/inbox/ack")
     async def inbox_ack(body: AckBody):
         """Borra los archivos que Studio ya guardo en IndexedDB. Nombres invalidos se ignoran."""
         removed = 0
         for n in body.names:
             try:
-                os.remove(_safe_path(n))
+                path = _safe_path(n)
+                os.remove(path)
                 removed += 1
             except (ValueError, OSError):
+                continue
+            try:
+                os.remove(path[:-4] + ".ref3d.json")
+            except OSError:
                 pass
         return {"ok": True, "removed": removed}
 

@@ -1524,7 +1524,7 @@ function cnUnits(st, route) {
   // Map edited in "Editar mapa", or a direct map (cnDirect: '3d', Anima lineart): it already is the control map,
   // so the preprocessor is skipped (module 'None').
   const m = S.pose.maps?.[mapKey(st)];
-  const ready = m?.edited || (cnDirect(st) ? m?.map : null);
+  const ready = m?.edited || (cnDirect(st) || m?.direct ? m?.map : null);
   const units = [{
     enabled: true, module: ready ? 'None' : cnModule(st), model: S.cn[type], image: ready || S.pose.dataURL, weight: st.poseWeight,
     guidance_start: 0, guidance_end: CN_TYPES[type].end,
@@ -1603,14 +1603,17 @@ async function generate() {
  * (~100-300 KB); photo references (pose, depth) can weigh MBs and are not kept.
  * Blobs, not data URLs: IndexedDB stores them as-is, and they stay out of params (saveConfig serializes params).
  * @param {object} st  settings snapshot of the job
- * @returns {Promise<object|null>} { map: Blob (the map actually sent), regional: Blob|null, scene, src, weight, cnRegional }
+ * kps: the scene's COCO-18 keypoints with visibility / facing (pose3d.js photograph extras) for the Pose ✓/✗ check;
+ * null when the map was edited (Espejar, Recortar, borrar: it no longer matches the scene) or the scene is older.
+ * @returns {Promise<object|null>} { map: Blob (the map actually sent), regional: Blob|null, scene, src, weight, cnRegional, kps }
  */
 async function ref3dSnapshot(st) {
   if (!S.pose || cnType(st) !== '3d') return null;
   const m = S.pose.maps?.[mapKey(st)];
   const map = m?.edited || m?.map || S.pose.dataURL;
   const regional = st.cnRegional && S.pose.regional ? await dataURLToBlob(S.pose.regional) : null;
-  return { map: await dataURLToBlob(map), regional, scene: S.pose.scene3d || null, src: S.pose.src || '', weight: st.poseWeight, cnRegional: !!st.cnRegional };
+  const kps = !m?.edited && S.pose.kps3d ? S.pose.kps3d : null;
+  return { map: await dataURLToBlob(map), regional, scene: S.pose.scene3d || null, src: S.pose.src || '', weight: st.poseWeight, cnRegional: !!st.cnRegional, kps };
 }
 
 function enqueue(job) {
@@ -1645,6 +1648,7 @@ async function runJob(job) {
       if (err && !job.records.length) throw err;
       job.state = 'done';
       fillTask(job);
+      poseCheckJob(job); // not awaited: CPU face model, it does not hold the queue
       if (err) {
         const n = job.records.length;
         $('.task-grid', job.card).after(el('div', 'task-error', esc(`Imagen ${n + 1} de ${job.count} falló: ${err.message}. Las ${n} anteriores quedaron guardadas.`)));
@@ -1657,6 +1661,7 @@ async function runJob(job) {
     const recs = job.collect ? await job.collect(res) : await collectTxt2img(job, res);
     job.records = recs; job.state = 'done';
     fillTask(job);
+    poseCheckJob(job);
   } catch (e) {
     stop(); job.state = 'error';
     const err = el('div', 'task-error', esc('Error: ' + e.message)); job.card.querySelector('.task-grid').replaceWith(err);
@@ -1753,6 +1758,46 @@ async function collectTxt2img(job, res) {
   return out;
 }
 
+/* ---------------------------------------------------------------- pose check */
+/**
+ * Pose ✓/✗ (scripts/posecheck.py): with several people the 3D map places the main one, but the one mostly hidden
+ * behind her often comes out elsewhere. After a Maniquí 3D job (its ref3d has the scene keypoints) every image goes
+ * to POST /studio/api/pose-check, which finds the faces (ADetailer face model, CPU) and compares them with where each
+ * mannequin's head is. Result on the record: r.pose = { ok, people: [{ i, ok, why }], extra }. It sees where each
+ * head is, not the rest of the body nor who is who.
+ */
+const POSE_WHY = { missing: 'no aparece donde está su maniquí', far: 'lejos de su maniquí', front: 'de frente donde el maniquí está de espaldas' };
+function poseLabel(p) {
+  if (p.ok) return 'Sigue al maniquí (cabezas en su lugar)';
+  const parts = p.people.filter((q) => !q.ok).map((q) => `Personaje ${q.i + 1}: ${POSE_WHY[q.why] || 'no coincide'}`);
+  if (p.extra) parts.push(`${p.extra} cara(s) donde no hay maniquí`);
+  return parts.join(' · ');
+}
+function poseBadge(r) {
+  const b = el('span', 'badge pose-badge ' + (r.pose.ok ? 'ok' : 'bad'), r.pose.ok ? 'Pose ✓' : 'Pose ✗');
+  b.title = poseLabel(r.pose);
+  return b;
+}
+/** Runs the check on a finished job's images, one by one; updates badges and the "Rehacer fallidas" button. */
+async function poseCheckJob(job) {
+  const kps = job.ref3d?.kps;
+  if (!kps || !(job.kind === 'txt2img' || job.kind === 'img2img') || !job.records?.length) return;
+  for (const r of job.records) {
+    if (r.pose) continue;
+    let p;
+    try {
+      const resp = await fetch('/studio/api/pose-check', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ image: await blobToDataURL(r.blob), kps }) });
+      if (resp.status === 404) { if (!S.poseCheckWarned) { S.poseCheckWarned = true; toast('Chequeo de pose: reinicia Forge para activarlo.', 'err'); } return; }
+      if (!resp.ok) return;
+      p = await resp.json();
+    } catch { return; }
+    r.pose = { ok: p.ok, people: p.people.map(({ i, ok, why }) => ({ i, ok, why })), extra: p.extra };
+    await DB.put(r);
+    $$(`[data-id="${r.id}"] .badges`).forEach((b) => { b.querySelector('.pose-badge')?.remove(); b.append(poseBadge(r)); });
+  }
+  if (job.card && job.state === 'done') updateTaskActions(job);
+}
+
 /* ---------------------------------------------------------------- task cards */
 function taskCard(job) {
   $('#feed-empty')?.remove();
@@ -1782,6 +1827,11 @@ function updateTaskActions(job) {
   } else if (job.state === 'done') {
     if (job.records.length > 1) btn('Comparar', 'grid', () => openCompare(job.records));
     if (job.kind === 'img2img' || job.kind === 'video') btn('Otra vez', 'redo', () => enqueue({ ...job, card: null, records: null }), 'Repetir (seed nueva si era aleatoria)');
+    const bad = (job.records || []).filter((r) => r.pose && !r.pose.ok).length;
+    if (bad && job.payload && (job.kind === 'txt2img' || job.kind === 'img2img')) btn(`Rehacer fallidas (${bad})`, 'redo', () => {
+      const path = job.kind === 'img2img' ? '/sdapi/v1/img2img' : '/sdapi/v1/txt2img';
+      enqueue({ ...job, count: bad, st: { ...job.st, seed: -1 }, card: null, records: null, exec: (o) => api(path, { ...job.payload, seed: -1, n_iter: 1, ...o }) });
+    }, 'Mismos ajustes y mapa, seeds nuevas: tantas como imágenes con Pose ✗');
     if (job.kind === 'txt2img') btn('Otra vez', 'redo', () => {
       const st = { ...job.st, seed: -1 };
       // Pose jobs reuse their queued payload (pose/base images may have changed since) with a new seed.
@@ -1825,6 +1875,7 @@ function thumb(r, list) {
     sb.onclick = (e) => { e.stopPropagation(); copyText(String(r.seed), 'Seed copiada'); };
     badges.append(sb);
   }
+  if (r.pose) badges.append(poseBadge(r));
   t.append(badges);
   const hb = el('div', 'hover-bar');
   const hbtn = (label, title, fn) => { const b = el('button', '', label); b.type = 'button'; b.title = title; b.onclick = (e) => { e.stopPropagation(); fn(); }; hb.append(b); };
@@ -2361,6 +2412,7 @@ async function reuseRef3d(r) {
   if (!S.pose) return false;
   S.pose.scene3d = f.scene || null;
   S.pose.regional = f.regional ? await blobToDataURL(f.regional) : null;
+  S.pose.kps3d = f.kps || null;
   renderPose();
   return true;
 }
@@ -2939,6 +2991,23 @@ async function handleUpload(file) {
  * @returns {Promise<number>} images added to the gallery
  */
 const INBOX_GRACE_MS = 30000;
+/**
+ * Maniquí 3D map of an API image (scripts/inbox.py saves it next to the PNG when the job had a 3dpose unit), in the
+ * record format of ref3dSnapshot so "Reusar parámetros" and Editar zona → "Mantener pose" work on API images too.
+ * The 3D scene JSON does not travel through the API: scene stays null ("Escena 3D" cannot reopen it).
+ * @param {string} name  inbox PNG name
+ * @returns {Promise<object|null>}
+ */
+async function inboxRef3d(name) {
+  try {
+    const resp = await fetch('/studio/api/inbox/ref3d?name=' + encodeURIComponent(name));
+    if (!resp.ok) return null;
+    const j = await resp.json();
+    if (!j?.map) return null;
+    return { map: await dataURLToBlob(j.map), regional: j.regional ? await dataURLToBlob(j.regional) : null,
+      scene: null, src: 'API', weight: j.weight ?? CN_TYPES['3d'].weight, cnRegional: !!j.regional };
+  } catch { return null; }
+}
 let inboxBusy = false;
 async function importInbox() {
   if (inboxBusy || !S.apiOk) return 0;
@@ -2963,7 +3032,8 @@ async function importInbox() {
         const { w, h } = await imgSize(blob);
         const cfg = parsed ? infotextToSettings(parsed) : {};
         const params = { ...DEFAULTS, prompt: '', loras: [], width: w, height: h, ...snapshot(cfg) };
-        await DB.put({ id: uid(), created: it.created, kind: 'api', blob, w, h, seed: cfg.seed ?? -1, model: cfg.checkpoint || S.model, vae: cfg.vae || 'Automatic', infotext, params, parent: null, fav: false });
+        const ref3d = it.ref3d ? await inboxRef3d(it.name) : null;
+        await DB.put({ id: uid(), created: it.created, kind: 'api', blob, w, h, seed: cfg.seed ?? -1, model: cfg.checkpoint || S.model, vae: cfg.vae || 'Automatic', infotext, params, parent: null, fav: false, ref3d });
         if (infotext) known.add(infotext);
         done.push(it.name); added++;
       } catch (e) { console.warn('inbox import', it.name, e); }
@@ -3274,6 +3344,7 @@ function renderParams(dl, parsed, rec) {
   };
   if (rec) add('Tipo', KIND_LABEL[rec.kind] || rec.kind);
   if (rec?.w) add('Resultado', `${rec.w} × ${rec.h}`);
+  if (rec?.pose) add('Pose', poseLabel(rec.pose));
   const P = parsed?.params || {};
   if (Object.keys(P).length) {
     PARAM_ROWS.forEach(([label, key]) => add(label, P[key], key === 'Seed' ? 'seed' : ''));
@@ -3610,12 +3681,16 @@ function cnPick(arch = ckptArch()) {
     if (ok) { S.st.cnType = ok; S.st.poseWeight = CN_TYPES[ok].weight; }
   }
 }
-async function setPose(blob, src) {
+/**
+ * Sets the Referencia image. maps: optional pre-filled control maps by mapKey ({map, direct: true} = send as is,
+ * no preprocessor; Escena 3D gives its exact depth and OpenPose this way).
+ */
+async function setPose(blob, src, maps = {}) {
   const [dataURL, size] = await Promise.all([blobToDataURL(blob), imgSize(blob)]);
   if (!size.w) { toast('No se pudo leer la imagen.', 'err'); return; }
   if (S.pose?.url) URL.revokeObjectURL(S.pose.url);
   // maps: control map preview per preprocessor (cache, so switching type back and forth is instant)
-  S.pose = { blob, dataURL, w: size.w, h: size.h, src, url: URL.createObjectURL(blob), maps: {} };
+  S.pose = { blob, dataURL, w: size.w, h: size.h, src, url: URL.createObjectURL(blob), maps };
   closeLightbox(); $('#picker').hidden = true;
   showView('generate'); syncUI(); setStatus();
   $('#pose-block').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -3802,12 +3877,22 @@ function openScene3d(scene) {
 window.studioP3D = {
   size: () => [S.st.width || 832, S.st.height || 1216],
   toast: (msg, kind) => toast(msg, kind),
-  async apply({ map, regional, scene }) {
-    if (cnType() !== '3d') { S.st.cnType = '3d'; S.st.poseWeight = CN_TYPES['3d'].weight; persist(); }
-    await setPose(map, 'Escena 3D');
+  /**
+   * "Usar este mapa" of the Escena 3D. Anima: the 3D map (type Maniquí 3D). Its depth and OpenPose go in too, ready
+   * for the Profundidad / Pose types (sent as is). Other checkpoints have no 3D adapter: type Profundidad (or Pose if
+   * it was chosen) with those exact maps.
+   */
+  async apply({ map, regional, scene, depth, openpose, openposeJson }) {
+    const maps = {};
+    const put = async (type, blob) => { if (blob) maps[mapKey({ ...S.st, cnType: type, cnSketch: false })] = { map: await blobToDataURL(blob), err: '', direct: true }; };
+    await put('depth', depth); await put('pose', openpose);
+    const want = S.cn['3d'] ? '3d' : cnType() === 'pose' && openpose ? 'pose' : 'depth';
+    if (cnType() !== want) { S.st.cnType = want; S.st.poseWeight = CN_TYPES[want].weight; persist(); }
+    await setPose(map, 'Escena 3D', maps);
     if (!S.pose) return;
     S.pose.scene3d = scene;
     S.pose.regional = regional ? await blobToDataURL(regional) : null;
+    S.pose.kps3d = openposeJson || null; // expected heads for the Pose ✓/✗ check (poseCheckJob)
     renderPose();
   },
 };

@@ -8,6 +8,8 @@ Two private stores, both outside version control (this extension is a public rep
   ``<bank>/<dir>/<id>_cond.png``. Built from toyxyz/boorupose_outline_10k (see docs/ANIMA_SKILLS.md §21).
 - 3D scenes: JSON files written by the "Escena 3D" editor (static/pose3d.js): bone rotations, root
   transforms, body sliders and camera, so a pose can be reopened and photographed from other angles.
+- "Mis poses": single-character poses saved from the editor, all in ``<scenes>/.user_poses.json``
+  ({name: {bones, hands, root}}); the leading dot keeps it out of the scenes list.
 
 Folders come from ``poses.json`` next to this extension (git-ignored) or the environment:
 ``{"bank_dir": "D:/my/pose_bank", "scenes_dir": "..."}``,
@@ -104,8 +106,30 @@ def _scene_file(name: str) -> str:
     return os.path.join(scenes_dir(), slug + ".json")
 
 
+def _user_poses_file() -> str:
+    return os.path.join(scenes_dir(), ".user_poses.json")
+
+
+def _user_poses() -> dict:
+    """{name: pose} from .user_poses.json ({} when missing or unreadable)."""
+    try:
+        with open(_user_poses_file(), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_user_poses(d: dict) -> None:
+    path = _user_poses_file()
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
 def register(app):
-    """Adds the /studio/api/pose-bank and /studio/api/poses3d routes to the Forge FastAPI app."""
+    """Adds the /studio/api/pose-bank, /studio/api/poses3d and /studio/api/poses3d-user routes to the Forge app."""
 
     @app.get("/studio/api/pose-bank")
     async def pose_bank_list():
@@ -170,6 +194,31 @@ def register(app):
                 json.dump(body.data, f, ensure_ascii=False)
             os.replace(tmp, path)
         return {"ok": True, "name": os.path.basename(path)[:-5]}
+
+    @app.get("/studio/api/poses3d-user")
+    async def user_poses_list():
+        """{poses: {name: {bones, hands, root}}}: the "Mis poses" library of the Escena 3D."""
+        return {"poses": _user_poses()}
+
+    @app.post("/studio/api/poses3d-user")
+    async def user_pose_save(body: SceneBody):
+        """Adds or overwrites one pose (name: 1-60 chars, trimmed)."""
+        name = body.name.strip()[:60]
+        if not name:
+            raise HTTPException(400, "nombre vacío")
+        with _lock:
+            d = _user_poses()
+            d[name] = body.data
+            _write_user_poses(d)
+        return {"ok": True, "name": name}
+
+    @app.delete("/studio/api/poses3d-user/{name}")
+    async def user_pose_delete(name: str):
+        with _lock:
+            d = _user_poses()
+            if d.pop(name, None) is not None:
+                _write_user_poses(d)
+        return {"ok": True}
 
     @app.delete("/studio/api/poses3d/{name}")
     async def scene_delete(name: str):
