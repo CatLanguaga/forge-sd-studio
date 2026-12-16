@@ -47,7 +47,8 @@ Studio detects what the server has and disables what is missing.
 | Keep character (experimental) | IP-Adapter (built in) + models; with low VRAM, also `patches/neo-opcional.patch` | With low VRAM it may be skipped silently |
 | Refresh ControlNet models without restarting | `patches/neo-opcional.patch` | Restart needed |
 | SFW / Sketchy / NSFW rating and blur | Nothing: uses `lib/nsfw_router.py` and the `*_terms.txt` files in this folder | — |
-| Characters (library) | Your own `characters.json` in this folder | Empty list |
+| Characters (library) | Character sheets `characters/<slug>.yaml` in the Forge root (or a legacy `characters.json` in this folder); needs PyYAML (ships with Forge) | Empty list |
+| Wildcards and variation batches | Text files in `wildcards/` in the Forge root | `__name__` tokens fail with "not found"; `{a\|b}` and `@sheet` still work |
 | Cloud (Google Drive) | [rclone](https://rclone.org/) with a remote, and `drive.json` | Does not connect |
 | Video | Wan 2.2 models and a lot of memory | Shows what is missing |
 
@@ -61,6 +62,16 @@ git -C extensions/adetailer apply ../sd-studio/patches/adetailer-neo.patch
 The second one is only needed if you already had ADetailer: the installer does not touch an existing folder.
 
 Patches are based on Forge Neo `14223a4b`, ADetailer `3a599f5` and sd-forge-couple `c7884e8`. They may not apply to other versions. The code supports reForge, but the current version was **not tested** there.
+
+## Character sheets, wildcards and variations
+
+Prompt tokens, expanded in the browser (`static/variations.js`) before the job is queued:
+
+- `@slug` / `@slug:outfit+futa`: a sheet from `characters/<slug>.yaml`. With an Anima checkpoint it becomes prose (`identidad`, `ropa`); with other models it becomes Danbooru tags (`tags:` block: `trigger`, `identidad`, `cuerpo`, `ropa`, `futa`, `neg`). The sheet's LoRAs go to the LoRA panel. A `@word` that is not a sheet stays as written.
+- `__name__`: a random line of `wildcards/name.txt` (subfolders allowed; `name.anima.txt` is used with Anima when present).
+- `{a|b|c}`: an inline choice.
+
+The "Variaciones" block picks the mode. **Azar**: one choice per image, seeded. **Sin repetir**: no repeats until the list runs out. **Combinatorio**: every combination, capped at 64 jobs, with a confirmation that shows the list. Each image stores the template and its picks. "Reusar parámetros" brings the template back, and "Variar…" in the lightbox re-rolls one slot with the same seed. A prompt without tokens behaves exactly as before.
 
 ## Cloud
 

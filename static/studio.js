@@ -234,8 +234,14 @@ const DEFAULTS = {
   couple: null, // Personajes por zona (couple.js coupleDefault); null and not an object: DEFAULTS is copied shallowly
   baseDenoise: 0.45, baseMode: 'edit', baseSize: 'image', baseFit: 1,
   poseWeight: 0.9, ipaOn: true, ipaWeight: 0.7, // Referencia (ControlNet unit strength / IP-Adapter)
+  // Referencia: guidance_end (fraction of the steps the map guides). null = the type's default (CN_TYPES[type].end).
+  // Anima with a pose map: 0.2 copies only the composition (anima-poses method B), 0.5 also the silhouette (method A).
+  poseEnd: null,
   cnType: 'pose', cnSketch: false, // Referencia: CN_TYPES key; lineart only: the image is the user's own sketch
   cnRegional: false, // Maniquí 3D from Escena 3D: add the anima_regional unit (one flat colour per person)
+  // Categorías activas (#gen-tags): comma list saved as r.tags on every image this panel queues (see enqueue).
+  // Not in CONFIG_KEYS on purpose: saved configs are reused across projects, categories are not.
+  tags: '',
   ...VID_DEFAULTS(),
 };
 /**
@@ -262,7 +268,7 @@ const isVideoLora = (name) => /lightx2v|wan2[._-]?[12]/i.test(String(name || '')
 const S = {
   st: { ...DEFAULTS, ...store.get('studio.settings', {}) },
   models: [], vaes: [], loras: [], loraNames: {}, loraCats: {}, loraFavs: new Set(), samplers: [], schedulers: [], upscalers: [],
-  hasAD: false, hasCouple: false, apiOk: false, model: '', ultra: '',
+  hasAD: false, hasCouple: false, hasSep: false, apiOk: false, model: '', ultra: '',
   neo: false, // true when the server is Forge Neo (detected in loadVaes(): no /sdapi/v1/sd-vae route)
   queue: [], running: null, lastRecord: null, coverBust: Date.now(),
   previews: null, // {checkpoint:Set, lora:Set} of names with a cover; null = unknown -> always try
@@ -309,6 +315,7 @@ function syncUI() {
   const st = S.st;
   if ($('#prompt').value !== st.prompt) $('#prompt').value = st.prompt;
   if ($('#negative').value !== st.negative) $('#negative').value = st.negative;
+  if ($('#gen-tags').value !== (st.tags || '')) $('#gen-tags').value = st.tags || '';
   $$('#aspect-chips .chip').forEach((b) => b.classList.toggle('active', b.dataset.aspect === st.aspect));
   $('#custom-size').hidden = st.aspect !== 'custom';
   $('#cw').value = st.width; $('#ch').value = st.height;
@@ -331,7 +338,7 @@ function syncUI() {
   setRange('hr-scale', st.hrScale); setRange('hr-denoise', st.hrDenoise); setRange('hr-steps', st.hrSteps);
   setRange('ad-denoise', st.adDenoise); setRange('ad-confidence', st.adConfidence);
   setRange('subseed-strength', st.subseedStrength); setRange('base-denoise', st.baseDenoise);
-  setRange('pose-weight', st.poseWeight); setRange('ipa-weight', st.ipaWeight);
+  setRange('pose-weight', st.poseWeight); setRange('ipa-weight', st.ipaWeight); setRange('pose-end', cnEnd(st));
   $('#subseed').value = st.subseed >= 0 ? st.subseed : '';
   // Mejoras (main panel): Face fix / Enhance Details (HiRes) / VAE Model
   const ff = $('#face-fix'), eh = $('#enhance-hires');
@@ -403,6 +410,7 @@ function bindInputs() {
     clearTimeout(chipTimer); chipTimer = setTimeout(() => { try { renderLoraChips(); } catch { /* vista no montada */ } }, 200);
   });
   $('#negative').addEventListener('input', (e) => { S.st.negative = e.target.value; persist(); });
+  $('#gen-tags').addEventListener('input', (e) => { S.st.tags = e.target.value; persist(); });
   $('#prompt').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); generate(); } });
   const sizeIn = () => { S.st.width = r8(+$('#cw').value || 1024); S.st.height = r8(+$('#ch').value || 1024); syncUI(); persist(); };
   $('#cw').addEventListener('change', sizeIn); $('#ch').addEventListener('change', sizeIn);
@@ -419,7 +427,7 @@ function bindInputs() {
   num('steps', 'steps', true); num('cfg', 'cfg'); num('clip', 'clip'); num('hr-scale', 'hrScale'); num('hr-denoise', 'hrDenoise');
   num('hr-steps', 'hrSteps'); num('ad-denoise', 'adDenoise'); num('ad-confidence', 'adConfidence');
   num('subseed-strength', 'subseedStrength'); num('base-denoise', 'baseDenoise');
-  num('pose-weight', 'poseWeight'); num('ipa-weight', 'ipaWeight');
+  num('pose-weight', 'poseWeight'); num('ipa-weight', 'ipaWeight'); num('pose-end', 'poseEnd');
   $('#subseed').addEventListener('change', (e) => { const v = parseInt(e.target.value, 10); S.st.subseed = Number.isFinite(v) && v >= 0 ? v : -1; persist(); });
   $('#subseed-random').onclick = () => { S.st.subseed = -1; syncUI(); persist(); };
   $('#adv-reset').onclick = (e) => {
@@ -437,7 +445,7 @@ function bindInputs() {
   $('#enhance-hires').onchange = (e) => { S.st.hires = e.target.checked; reconcileQuality(); syncUI(); persist(); };
   $('#face-fix').onchange = (e) => { S.st.adetailer = e.target.checked; reconcileQuality(); syncUI(); persist(); };
   $('#vae-select').onchange = (e) => setVae(e.target.value);
-  $('#generate').onclick = generate;
+  $('#generate').onclick = () => generate(); // sin el evento: generate(st) recibe settings (variations.js)
   $('#save-config').onclick = saveCurrentConfig;
   $('#model-card').onclick = () => openPicker('checkpoint');
   $('#add-lora').onclick = () => openPicker('lora');
@@ -566,6 +574,8 @@ async function loadServer() {
     Object.assign(S, { models: imgModels, allModels: models, vaes, loras: imgLoras, allLoras: loras, loraNames, samplers, schedulers, upscalers, apiOk: true });
     S.hasAD = [...(scripts.txt2img || [])].some((n) => /adetailer/i.test(n));
     S.hasCouple = ['txt2img', 'img2img'].every((k) => (scripts[k] || []).includes('forge couple'));
+    // Anima Separation (extensions/sd-forge-anima-separation): the "Siluetas 3D" method of Personajes por zona
+    S.hasSep = ['txt2img', 'img2img'].every((k) => (scripts[k] || []).includes('anima separation'));
     // Extra ADetailer detectors (e.g. an NSFW YOLO dropped in models/adetailer) become zone options
     // `model:<file>`; the built-in ones (LORA_ZONES), the -s variants and mediapipe are left out.
     S.adExtraModels = [];
@@ -1354,9 +1364,13 @@ function zoneGroups(st) {
   });
   return groups;
 }
-/** Prompt sent to the server: scene + one line per region with "Personajes por zona", then the LoRA tags. */
-function fullPrompt(st) {
-  return [coupleOf(st) ? couplePieces(st).join('\n') : st.prompt.trim(), loraTags(st)].filter(Boolean).join(' ');
+/**
+ * Prompt sent to the server: scene + one line per region with "Personajes por zona" (Siluetas 3D: "ADDREGION"
+ * blocks, see coupleJoin), then the LoRA tags.
+ * @param {boolean} [plainRegions]  Siluetas 3D without a regional map: regions joined as plain tags
+ */
+function fullPrompt(st, plainRegions = false) {
+  return [coupleOf(st) ? coupleJoin(st, plainRegions) : st.prompt.trim(), loraTags(st)].filter(Boolean).join(' ');
 }
 /**
  * Scheduler for passes that start from an existing image (ADetailer, hires fix, img2img).
@@ -1485,6 +1499,13 @@ function rSize(n) { return ckptArch() === 'anima' ? Math.max(256, Math.round(n /
  * cleaner than the plain 0.3 pass; the gain is modest and costs ~+25 % time (97 s -> 122 s at 1440x1920).
  */
 const CN_TILE = { module: 'tile_resample', weight: 0.6, denoise: 0.55 };
+/**
+ * guidance_end of the Referencia unit: the "Hasta cuándo guía" slider (st.poseEnd), or the type's default when unset
+ * (older saved settings, or right after switching type).
+ * @param {object} [st]  settings snapshot
+ * @returns {number} 0.05-1
+ */
+function cnEnd(st = S.st) { const v = Number(st.poseEnd); return st.poseEnd != null && Number.isFinite(v) && v > 0 ? Math.min(1, v) : CN_TYPES[cnType(st)].end; }
 /** Current control type key (older saved settings have none). */
 function cnType(st = S.st) { return CN_TYPES[st.cnType] ? st.cnType : 'pose'; }
 /** Preprocessor for the current type (lineart + own sketch -> invert). */
@@ -1527,7 +1548,7 @@ function cnUnits(st, route) {
   const ready = m?.edited || (cnDirect(st) || m?.direct ? m?.map : null);
   const units = [{
     enabled: true, module: ready ? 'None' : cnModule(st), model: S.cn[type], image: ready || S.pose.dataURL, weight: st.poseWeight,
-    guidance_start: 0, guidance_end: CN_TYPES[type].end,
+    guidance_start: 0, guidance_end: cnEnd(st),
     resize_mode: 'Crop and Resize', pixel_perfect: true, control_mode: 'Balanced', save_detected_map: false,
   }];
   // Escena 3D maps carry a regional map (flat colour per person): optional second LLLite unit. toyxyz pairs it with
@@ -1566,11 +1587,19 @@ function txt2imgPayload(st, route = 'none') {
   return p;
 }
 
-async function generate() {
+/**
+ * Encola la generación actual.
+ * @param {object} [stOverride]  settings ya resueltos (variations.js: una variante con el prompt sin tokens).
+ *   Sin él, un prompt con @ficha / __wildcard__ / {a|b} pasa por varIntercept, que llama de nuevo a
+ *   generate(st) por cada variante.
+ */
+async function generate(stOverride) {
   if (!S.apiOk) { toast('Sin conexión con la API de reForge.', 'err'); return; }
   if (!S.st.prompt.trim() && !S.base && !S.pose) { toast('Escribe un prompt primero.', 'err'); $('#prompt').focus(); return; }
   if (S.pose && !S.cn[cnType()]) { toast(`Falta el modelo ControlNet de "${CN_TYPES[cnType()].label}": ejecuta descargar_pose.bat y reinicia.`, 'err'); return; }
-  const st = JSON.parse(JSON.stringify(S.st));
+  if (stOverride instanceof Event) stOverride = undefined; // por si algún handler pasa generate directo
+  if (!stOverride && typeof varIntercept === 'function' && await varIntercept()) return;
+  const st = stOverride || JSON.parse(JSON.stringify(S.st));
   // Validate the ADetailer units now (too many zones) instead of failing inside the queue.
   if (S.hasAD && (st.adetailer || hasZoneLoras(st))) { try { adArgs(false, st); } catch (err) { toast(err.message, 'err'); return; } }
   const route = poseRoute(st);
@@ -1580,7 +1609,8 @@ async function generate() {
     const [w, h] = baseSize(st); const payload = img2imgPayload(st, route);
     const title = (route !== 'none' ? '[pose] ' : '') + (st.prompt || 'Imagen base');
     const ref3d = route !== 'none' ? await ref3dSnapshot(st) : null;
-    enqueue({ kind: 'img2img', title, count: st.count, ar: w / h, st: { ...st, width: w, height: h, pose: route !== 'none' }, ref3d, payload, exec: (o) => api('/sdapi/v1/img2img', { ...payload, ...o }) });
+    const refmap = route !== 'none' ? await refmapSnapshot(st) : null;
+    enqueue({ kind: 'img2img', title, count: st.count, ar: w / h, st: { ...st, width: w, height: h, pose: route !== 'none' }, ref3d, refmap, payload, exec: (o) => api('/sdapi/v1/img2img', { ...payload, ...o }) });
     return;
   }
   if (route !== 'none') {
@@ -1588,7 +1618,8 @@ async function generate() {
     [st.width, st.height] = poseSize(); const payload = txt2imgPayload(st, route);
     const title = (route === 'char' ? '[personaje+pose] ' : '[pose] ') + (st.prompt || 'Pose de referencia');
     const ref3d = await ref3dSnapshot(st);
-    enqueue({ kind: 'txt2img', title, count: st.count, ar: st.width / st.height, st: { ...st, pose: true }, ref3d, payload, exec: (o) => api('/sdapi/v1/txt2img', { ...payload, ...o }) });
+    const refmap = await refmapSnapshot(st);
+    enqueue({ kind: 'txt2img', title, count: st.count, ar: st.width / st.height, st: { ...st, pose: true }, ref3d, refmap, payload, exec: (o) => api('/sdapi/v1/txt2img', { ...payload, ...o }) });
     return;
   }
   enqueue({
@@ -1616,6 +1647,24 @@ async function ref3dSnapshot(st) {
   return { map: await dataURLToBlob(map), regional, scene: S.pose.scene3d || null, src: S.pose.src || '', weight: st.poseWeight, cnRegional: !!st.cnRegional, kps };
 }
 
+/**
+ * Control map of a non-3D Referencia (Líneas, Pose, Profundidad, Bordes) for "Mis creaciones", so every image keeps
+ * the map it was made with. '3d' keeps using ref3dSnapshot (its record also feeds Mantener pose / Siluetas).
+ * The map is the one in S.pose.maps for the job's preprocessor: the edited map, or the detected / direct one that
+ * cnUnits sent (Anima lineart goes as is; on SDXL the server runs the same preprocessor as the preview).
+ * @param {object} st  settings snapshot of the job
+ * @returns {Promise<object|null>} { map: Blob, type, weight, end, src } or null (no reference, 3D, or map not ready)
+ */
+async function refmapSnapshot(st) {
+  if (!S.pose) return null;
+  const type = cnType(st);
+  if (type === '3d') return null;
+  const m = S.pose.maps?.[mapKey(st)];
+  const map = m?.edited || m?.map;
+  if (!map) return null;
+  return { map: await dataURLToBlob(map), type, weight: st.poseWeight, end: cnEnd(st), src: S.pose.src || '' };
+}
+
 function enqueue(job) {
   // Image jobs on a model whose VAE / text encoder files are missing would end in a Forge AssertionError.
   const miss = job.kind !== 'video' && job.kind !== 'upscale' && S.neo ? missingText() : '';
@@ -1623,6 +1672,8 @@ function enqueue(job) {
   job.id = uid(); job.state = 'queued';
   // Shown by the lightbox for slots still in the queue (see sessionList / renderParams).
   job.model = S.model; job.queuedAt = Date.now(); job.preview = null; job.previewSlot = -1;
+  // Categorías: the active ones of the Generate panel plus, for derived jobs (upscale, refine, zone...), the parent's.
+  job.tags = normTags([...(job.parent ? DB.cache?.get(job.parent)?.tags || [] : []), ...normTags(S.st.tags)]);
   job.card = taskCard(job);
   updateTaskActions(job);
   S.queue.push(job); setStatus(); pump();
@@ -1749,7 +1800,7 @@ async function collectTxt2img(job, res) {
     const blob = await dataURLToBlob(toDataURL(imgs[i]));
     const { w, h } = await imgSize(blob);
     const st = { ...job.st, seed: seeds[i] ?? job.st.seed };
-    const r = { id: uid(), created: Date.now() + i, kind: job.kind, blob, w, h, seed: seeds[i] ?? -1, model: S.model, vae: job.st.vae || 'Automatic', infotext: texts[i] || '', params: st, parent: job.parent || null, fav: false, ref3d: job.ref3d || null };
+    const r = { id: uid(), created: Date.now() + i, kind: job.kind, blob, w, h, seed: seeds[i] ?? -1, model: S.model, vae: job.st.vae || 'Automatic', infotext: texts[i] || '', params: st, parent: job.parent || null, fav: false, ref3d: job.ref3d || null, refmap: job.refmap || null, tags: job.tags || [] };
     await DB.put(r); out.push(r);
   }
   // Forge Couple interrupts the job on error and the API still answers 200.
@@ -1876,7 +1927,7 @@ function thumb(r, list) {
     badges.append(sb);
   }
   if (r.pose) badges.append(poseBadge(r));
-  t.append(badges);
+  t.append(badges, cardTags(r));
   const hb = el('div', 'hover-bar');
   const hbtn = (label, title, fn) => { const b = el('button', '', label); b.type = 'button'; b.title = title; b.onclick = (e) => { e.stopPropagation(); fn(); }; hb.append(b); };
   if (r.kind === 'video') {
@@ -1907,8 +1958,10 @@ async function improve(r, mode) {
   if (!S.apiOk) { toast('Sin conexión con la API.', 'err'); return; }
   const src = await blobToDataURL(r.blob);
   const st = { ...DEFAULTS, ...(r.params || {}) };
-  const base = { prompt: fullPrompt(st), negative_prompt: st.negative, sampler_name: st.sampler, scheduler: partialScheduler(st.scheduler), cfg_scale: st.cfg, init_images: [src], save_images: true, send_images: true, override_settings: { CLIP_stop_at_last_layers: st.clip, sd_vae: vaeOverride(resolveVae(r.vae || st.vae) || S.st.vae), ...coupleOverride(st) } };
-  const regions = coupleOf(st) ? { alwayson_scripts: coupleArgs(st) } : {}; // keep the characters apart in the new pass too
+  // Siluetas 3D: the new pass uses the image's own regional map (ref3d), not the active Referencia's
+  const sepMap = coupleOf(st) && coupleIsSep(st) ? (r.ref3d?.regional ? await blobToDataURL(r.ref3d.regional) : null) : undefined;
+  const base = { prompt: fullPrompt(st, sepMap === null), negative_prompt: st.negative, sampler_name: st.sampler, scheduler: partialScheduler(st.scheduler), cfg_scale: st.cfg, init_images: [src], save_images: true, send_images: true, override_settings: { CLIP_stop_at_last_layers: st.clip, sd_vae: vaeOverride(resolveVae(r.vae || st.vae) || S.st.vae), ...coupleOverride(st) } };
+  const regions = coupleOf(st) && sepMap !== null ? { alwayson_scripts: coupleArgs(st, sepMap) } : {}; // keep the characters apart in the new pass too
   let job;
   if (mode === 'upscale') {
     job = { kind: 'upscale', title: `${r.w}×${r.h} → ${r.w * 2}×${r.h * 2} (${S.ultra})`, count: 1, ar: r.w / r.h, st, parent: r.id,
@@ -2335,6 +2388,8 @@ function renderLightbox() {
   ['#lb-base', '#lb-animate', '#lb-saveconfig', '#lb-cover', '#lb-prompt'].forEach((s) => { $(s).hidden = isVid; });
   $('#lb-lastframe').hidden = !isVid;
   $('#lb-fix').hidden = isVid || !S.hasAD;
+  // "Variar…" solo para imágenes que salieron de una plantilla con slots (variations.js).
+  $('#lb-vary').hidden = isVid || !(r.params?.template && Object.keys(r.params.picks || {}).length);
   $('#lb-prev').hidden = LB.i <= 0; $('#lb-next').hidden = LB.i >= LB.list.length - 1;
   $('#lb-fav').classList.toggle('on', !!r.fav);
   renderParams($('#lb-meta'), parseInfotext(r.infotext), r);
@@ -2371,14 +2426,18 @@ function bindLightbox() {
   };
   $$('[data-improve]').forEach((b) => b.onclick = () => improve(LB.list[LB.i], b.dataset.improve));
   $('#lb-zone').onclick = () => openZoneEditor(LB.list[LB.i]);
+  $('#lb-vary').onclick = () => { const r = LB.list[LB.i]; closeLightbox(); varVaryRecord(r); };
   $('#lb-addchar').onclick = () => openZoneEditor(LB.list[LB.i], 'add');
   $('#var-strength').oninput = (e) => { $('#var-o').textContent = e.target.value; };
   $('#lb-base').onclick = () => { const r = LB.list[LB.i]; closeLightbox(); setBase(r.blob, 'De mis creaciones'); };
   $('#lb-reuse').onclick = async () => {
     const r = LB.list[LB.i]; closeLightbox();
     if (r.kind === 'video') { reuseVideoParams(r); return; }
-    await applySettings({ ...r.params, checkpoint: r.model, vae: r.vae }, true); showView('generate');
-    toast(await reuseRef3d(r) ? 'Parámetros y Referencia 3D cargados.' : 'Parámetros cargados.', 'ok');
+    // Imagen de una plantilla (variations.js): vuelve la plantilla con tokens, no el texto resuelto.
+    const tpl = r.params?.template ? { prompt: r.params.template, negative: r.params.negTemplate ?? r.params.negative } : {};
+    await applySettings({ ...r.params, ...tpl, checkpoint: r.model, vae: r.vae }, true); showView('generate');
+    const how = (await reuseRef3d(r)) ? 'Parámetros y Referencia 3D cargados.' : (await reuseRefmap(r)) ? 'Parámetros y Referencia cargados.' : 'Parámetros cargados.';
+    toast(how, 'ok');
   };
   $('#lb-prompt').onclick = () => {
     const r = LB.list[LB.i]; closeLightbox();
@@ -2407,7 +2466,7 @@ function bindLightbox() {
  */
 async function reuseRef3d(r) {
   const f = r.ref3d; if (!f?.map) return false;
-  S.st.cnType = '3d'; S.st.poseWeight = f.weight ?? CN_TYPES['3d'].weight; S.st.cnRegional = !!f.cnRegional; persist();
+  S.st.cnType = '3d'; S.st.poseWeight = f.weight ?? CN_TYPES['3d'].weight; S.st.poseEnd = null; S.st.cnRegional = !!f.cnRegional; persist();
   await setPose(f.map, 'Reusada: ' + (f.src || 'Referencia 3D'));
   if (!S.pose) return false;
   S.pose.scene3d = f.scene || null;
@@ -2415,6 +2474,22 @@ async function reuseRef3d(r) {
   S.pose.kps3d = f.kps || null;
   renderPose();
   return true;
+}
+
+/**
+ * "Reusar parámetros" for a record made with a non-3D Referencia (refmap, see refmapSnapshot / inboxRef3d): sets the
+ * type and strength and loads the saved map as a direct map (module 'None' in cnUnits), so the pose comes back exactly
+ * and nothing is detected again. The original picture is not stored (decision 2026-12-15: map only), so the
+ * Referencia block shows the map itself. The end of the unit follows CN_TYPES (API jobs may have used another one).
+ * @param {object} r  record of "Mis creaciones"
+ * @returns {Promise<boolean>} true when a reference was restored
+ */
+async function reuseRefmap(r) {
+  const f = r.refmap; if (!f?.map || !CN_TYPES[f.type] || f.type === '3d') return false;
+  S.st.cnType = f.type; S.st.cnSketch = false; S.st.poseWeight = f.weight ?? CN_TYPES[f.type].weight; S.st.poseEnd = f.end ?? null; persist();
+  const map = await blobToDataURL(f.map);
+  await setPose(f.map, 'Reusada: ' + (f.src || CN_TYPES[f.type].label), { [mapKey(S.st)]: { map, err: '', direct: true } });
+  return !!S.pose;
 }
 
 /* ======================================================================= compare */
@@ -2612,8 +2687,9 @@ function markSensitive(card, r) {
  * - model: checkpoint short name ('' = any)       - lora: LoRA name ('' = any)
  * - kinds: effective kinds (see kindOf); empty = any
  * - origin: 'all' | 'studio' | 'api'               - date: 'all' | 'today' | '7' | '30' (days)
+ * - tag: categoría ('' = any, TAG_NONE = images without any)
  */
-const GF_DEFAULT = { q: '', model: '', lora: '', kinds: [], origin: 'all', date: 'all' };
+const GF_DEFAULT = { q: '', model: '', lora: '', tag: '', kinds: [], origin: 'all', date: 'all' };
 const GF = { ...GF_DEFAULT, ...store.get('studio.gallery.filters', {}), q: '' };
 const saveGF = () => { const { q, ...rest } = GF; store.set('studio.gallery.filters', rest); };
 /** Kinds offered as "Tipo" chips ('api' is an origin, it has its own toggle). */
@@ -2648,6 +2724,129 @@ function lorasOf(r) {
   loraCache.set(r.id, s);
   return s;
 }
+/* ----------------------------------------------------------------------- categorías (r.tags)
+ * Free labels, several per image, to classify and find creations. Sources: the "Categorías" field of Generate
+ * (enqueue), "Categorías" in the selection bar (bulkTags), the image details (addTagsRow), and API clients, which
+ * send alwayson_scripts {"Studio Inbox": {"args": ["a, b"]}}: scripts/inbox.py writes "Studio tags: a, b" into the
+ * infotext and importInbox / handleUpload read it back (infotextTags).
+ */
+/** Value of the "Sin categoría" option of #gf-tag. normTags collapses spaces and trims, so no real tag can equal it. */
+const TAG_NONE = ' sin categoría ';
+/**
+ * Normalize categories (same rule as norm_tags in scripts/inbox.py).
+ * @param {string|string[]|null|undefined} x  comma-separated text or a list
+ * @returns {string[]} lowercase, single spaces, max 40 chars, no empty ones or duplicates, in input order
+ */
+function normTags(x) {
+  const items = Array.isArray(x) ? x : String(x || '').split(',');
+  const out = [];
+  for (const t0 of items) {
+    const t = String(t0 ?? '').replace(/,/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 40).trim();
+    if (t && !out.includes(t)) out.push(t);
+  }
+  return out;
+}
+/** Categories of a record (older records have no field). */
+const tagsOf = (r) => r.tags || [];
+/**
+ * Categories written by scripts/inbox.py in an infotext: "Studio tags: a" or, with several, "Studio tags: \"a, b\""
+ * (Forge quotes parameter values that contain commas, as JSON strings).
+ * @param {string} [infotext]
+ * @returns {string[]}
+ */
+function infotextTags(infotext) {
+  const m = /(?:^|,\s*|\n)Studio tags:\s*("(?:[^"\\]|\\.)*"|[^,\n]*)/.exec(infotext || '');
+  if (!m) return [];
+  let v = m[1];
+  if (v.startsWith('"')) { try { v = JSON.parse(v); } catch { v = v.slice(1, -1); } }
+  return normTags(v);
+}
+/** Every category used in the history, most used first (fills the #tag-list datalist). */
+function fillTagList(counts) {
+  const dl = $('#tag-list');
+  if (dl) dl.replaceChildren(...[...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([k]) => new Option(k)));
+}
+/**
+ * Category chips of a gallery card (up to 3, then "+n"). Clicking one filters Creaciones by it.
+ * @param {object} r  history record
+ * @returns {HTMLElement}
+ */
+function cardTags(r) {
+  const box = el('div', 'tag-chips'), ts = tagsOf(r);
+  ts.slice(0, 3).forEach((t) => {
+    const c = el('button', 'tag-chip', esc(t)); c.type = 'button'; c.title = 'Filtrar por esta categoría';
+    c.onclick = (e) => { e.stopPropagation(); filterByTag(t); };
+    box.append(c);
+  });
+  if (ts.length > 3) { const more = el('span', 'tag-chip more', `+${ts.length - 3}`); more.title = ts.slice(3).join(', '); box.append(more); }
+  box.hidden = !ts.length;
+  return box;
+}
+/** Repaint the category chips of every card showing a record. */
+const repaintCardTags = (r) => $$(`[data-id="${r.id}"] .tag-chips`).forEach((b) => b.replaceWith(cardTags(r)));
+/** Show Creaciones filtered by one category (lightbox closed). */
+function filterByTag(t) {
+  if (!$('#lightbox').hidden) closeLightbox();
+  GF.tag = t; saveGF();
+  if ($('#view-gallery').classList.contains('active')) renderGallery(); else showView('gallery');
+}
+/**
+ * Replace a record's categories and save it.
+ * @param {object} r  history record
+ * @param {string[]} tags
+ */
+async function saveTags(r, tags) {
+  r.tags = normTags(tags);
+  await DB.put(r);
+  repaintCardTags(r);
+}
+/**
+ * "Mis creaciones" image details: editable "Categorías" row (chips with ×, Enter in the input adds).
+ * @param {HTMLElement} dl  details list
+ * @param {object} rec  history record
+ */
+function addTagsRow(dl, rec) {
+  dl.append(el('dt', '', esc(tr('Categorías'))));
+  const dd = el('dd', 'tags-edit');
+  const paint = (focus) => {
+    dd.replaceChildren();
+    tagsOf(rec).forEach((t) => {
+      const c = el('button', 'tag-chip', `${esc(t)} <b>×</b>`); c.type = 'button'; c.title = tr('Quitar');
+      c.onclick = () => saveTags(rec, tagsOf(rec).filter((x) => x !== t)).then(() => paint(false));
+      dd.append(c);
+    });
+    const inp = el('input'); inp.type = 'text'; inp.setAttribute('list', 'tag-list'); inp.placeholder = tr('+ categoría (Enter)');
+    inp.onkeydown = (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      const add = normTags(inp.value);
+      if (add.length) saveTags(rec, [...tagsOf(rec), ...add]).then(() => paint(true));
+    };
+    dd.append(inp);
+    if (focus) inp.focus();
+  };
+  paint(false);
+  dl.append(dd);
+}
+/**
+ * Selection bar: add or remove the category typed in #sel-tag-in to/from every selected image (one transaction).
+ * @param {boolean} add  true = add, false = remove
+ */
+async function bulkTags(add) {
+  const tags = normTags($('#sel-tag-in').value);
+  if (!tags.length) { toast('Escribí una categoría.', 'err'); $('#sel-tag-in').focus(); return; }
+  const recs = [];
+  GV.list.forEach((r) => {
+    if (!GSEL.ids.has(r.id)) return;
+    const cur = tagsOf(r);
+    const next = add ? normTags([...cur, ...tags]) : cur.filter((t) => !tags.includes(t));
+    if (next.length !== cur.length) { r.tags = next; recs.push(r); }
+  });
+  if (!recs.length) { toast(add ? 'Ya tenían esa categoría.' : 'Ninguna tenía esa categoría.'); return; }
+  await DB.putMany(recs);
+  toast(`${recs.length} ${add ? 'con categoría' : 'sin categoría'} «${tags.join(', ')}».`, 'ok');
+  renderGallery();
+}
 /**
  * First timestamp included by the date filter.
  * @param {'all'|'today'|'7'|'30'} d
@@ -2675,9 +2874,10 @@ function applyGalleryFilters(all, f, onlyFav) {
     if (from && r.created < from) return false;
     if (f.model && modelOf(r) !== f.model) return false;
     if (f.lora && !lorasOf(r).has(f.lora)) return false;
+    if (f.tag && (f.tag === TAG_NONE ? tagsOf(r).length > 0 : !tagsOf(r).includes(f.tag))) return false;
     if (kinds.size && !kinds.has(kindOf(r))) return false;
     if (words.length) {
-      const text = `${r.params?.prompt || ''}\n${r.infotext || ''}`.toLowerCase();
+      const text = `${r.params?.prompt || ''}\n${r.infotext || ''}\n${tagsOf(r).join('\n')}`.toLowerCase();
       if (!words.every((w) => text.includes(w))) return false;
     }
     return true;
@@ -2703,11 +2903,21 @@ function fillFacet(sel, counts, anyLabel, current) {
  * @param {object[]} all  every history record
  */
 function buildFacets(all) {
-  const models = new Map(), loras = new Map(), kinds = new Map();
+  const models = new Map(), loras = new Map(), kinds = new Map(), tags = new Map();
   const inc = (m, k) => m.set(k, (m.get(k) || 0) + 1);
-  all.forEach((r) => { inc(models, modelOf(r)); lorasOf(r).forEach((l) => inc(loras, l)); inc(kinds, kindOf(r)); });
+  let untagged = 0;
+  all.forEach((r) => {
+    inc(models, modelOf(r)); lorasOf(r).forEach((l) => inc(loras, l)); inc(kinds, kindOf(r));
+    const ts = tagsOf(r); ts.forEach((t) => inc(tags, t)); if (!ts.length) untagged++;
+  });
   fillFacet($('#gf-model'), models, 'Todos los modelos', GF.model);
   fillFacet($('#gf-lora'), loras, 'Todas las LoRAs', GF.lora);
+  // Categorías: like the other facets plus "Sin categoría" (TAG_NONE) right after "Todas".
+  const tagSel = $('#gf-tag');
+  fillFacet(tagSel, tags, 'Todas las categorías', GF.tag === TAG_NONE ? '' : GF.tag);
+  tagSel.add(new Option(`${tr('Sin categoría')} (${untagged})`, TAG_NONE), 1);
+  tagSel.value = GF.tag; tagSel.classList.toggle('active', !!GF.tag);
+  fillTagList(tags);
   $$('#gf-kinds .chip').forEach((b) => {
     const n = kinds.get(b.dataset.kind) || 0;
     b.innerHTML = `${esc(KIND_LABEL[b.dataset.kind])} <small>${n}</small>`;
@@ -2715,7 +2925,7 @@ function buildFacets(all) {
   });
 }
 /** True when any filter differs from its default (enables "Limpiar"). */
-const filtersActive = () => !!(GF.q.trim() || GF.model || GF.lora || GF.kinds.length || GF.origin !== 'all' || GF.date !== 'all');
+const filtersActive = () => !!(GF.q.trim() || GF.model || GF.lora || GF.tag || GF.kinds.length || GF.origin !== 'all' || GF.date !== 'all');
 /** Reflect GF in the chip groups (after load or "Limpiar"). */
 function syncFilterUI() {
   $('#gf-q').value = GF.q;
@@ -2943,6 +3153,7 @@ function bindGallery() {
   $('#gf-q').oninput = (e) => { clearTimeout(qTimer); qTimer = setTimeout(() => { GF.q = e.target.value; renderGallery(); }, 200); };
   $('#gf-model').onchange = (e) => { GF.model = e.target.value; changed(); };
   $('#gf-lora').onchange = (e) => { GF.lora = e.target.value; changed(); };
+  $('#gf-tag').onchange = (e) => { GF.tag = e.target.value; changed(); };
   $$('#gf-origin .chip').forEach((b) => b.onclick = () => { GF.origin = b.dataset.v; changed(); });
   $$('#gf-date .chip').forEach((b) => b.onclick = () => { GF.date = b.dataset.v; changed(); });
   $$('#gf-kinds .chip').forEach((b) => b.onclick = () => {
@@ -2959,6 +3170,11 @@ function bindGallery() {
   $('#sel-fav').onclick = () => bulkFav(true);
   $('#sel-unfav').onclick = () => bulkFav(false);
   $('#sel-delete').onclick = bulkDelete;
+  $('#sel-tag-add').onclick = () => bulkTags(true);
+  $('#sel-tag-del').onclick = () => bulkTags(false);
+  $('#sel-tag-in').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); bulkTags(true); } };
+  // Datalist for #gen-tags before Creaciones is ever opened.
+  DB.all().then((all) => { const m = new Map(); all.forEach((r) => tagsOf(r).forEach((t) => m.set(t, (m.get(t) || 0) + 1))); fillTagList(m); }).catch(() => {});
   $('#sel-cancel').onclick = () => setSelecting(false);
   syncFilterUI();
 }
@@ -2969,7 +3185,7 @@ async function handleUpload(file) {
   const parsed = await readImageInfo(blob);
   const cfg = parsed ? infotextToSettings(parsed) : {};
   const params = { ...DEFAULTS, prompt: '', loras: [], width: w, height: h, ...snapshot(cfg) };
-  const r = { id: uid(), created: Date.now(), kind: 'upload', blob, w, h, seed: cfg.seed ?? -1, model: cfg.checkpoint || S.model, vae: cfg.vae || S.st.vae, infotext: parsed?.raw || '', params, fav: false };
+  const r = { id: uid(), created: Date.now(), kind: 'upload', blob, w, h, seed: cfg.seed ?? -1, model: cfg.checkpoint || S.model, vae: cfg.vae || S.st.vae, infotext: parsed?.raw || '', params, fav: false, tags: infotextTags(parsed?.raw) };
   await DB.put(r);
   await renderGallery();
   openLightbox([r], 0);
@@ -2992,8 +3208,9 @@ async function handleUpload(file) {
  */
 const INBOX_GRACE_MS = 30000;
 /**
- * Maniquí 3D map of an API image (scripts/inbox.py saves it next to the PNG when the job had a 3dpose unit), in the
- * record format of ref3dSnapshot so "Reusar parámetros" and Editar zona → "Mantener pose" work on API images too.
+ * Reference map of an API image (scripts/inbox.py saves it next to the PNG when the job used ControlNet). Type '3d'
+ * comes in the record format of ref3dSnapshot (so "Reusar parámetros" and Editar zona → "Mantener pose" work on API
+ * images too); any other type (anima-poses sends lineart / PiDi maps) in the format of refmapSnapshot.
  * The 3D scene JSON does not travel through the API: scene stays null ("Escena 3D" cannot reopen it).
  * @param {string} name  inbox PNG name
  * @returns {Promise<object|null>}
@@ -3004,7 +3221,14 @@ async function inboxRef3d(name) {
     if (!resp.ok) return null;
     const j = await resp.json();
     if (!j?.map) return null;
-    return { map: await dataURLToBlob(j.map), regional: j.regional ? await dataURLToBlob(j.regional) : null,
+    // Sidecars written before 2026-12-15 have no type: they only existed for Maniquí 3D.
+    const type = CN_TYPES[j.type] ? j.type : (j.type ? 'lineart' : '3d');
+    if (type !== '3d') {
+      // refmap record (see refmapSnapshot); weight / end as the API job sent them (anima-poses: 0.6 / 0.2).
+      return { type, map: await dataURLToBlob(j.map), weight: j.weight ?? CN_TYPES[type].weight,
+        end: j.end ?? CN_TYPES[type].end, src: 'API' + (j.model ? ' · ' + j.model : '') };
+    }
+    return { type, map: await dataURLToBlob(j.map), regional: j.regional ? await dataURLToBlob(j.regional) : null,
       scene: null, src: 'API', weight: j.weight ?? CN_TYPES['3d'].weight, cnRegional: !!j.regional };
   } catch { return null; }
 }
@@ -3032,8 +3256,10 @@ async function importInbox() {
         const { w, h } = await imgSize(blob);
         const cfg = parsed ? infotextToSettings(parsed) : {};
         const params = { ...DEFAULTS, prompt: '', loras: [], width: w, height: h, ...snapshot(cfg) };
-        const ref3d = it.ref3d ? await inboxRef3d(it.name) : null;
-        await DB.put({ id: uid(), created: it.created, kind: 'api', blob, w, h, seed: cfg.seed ?? -1, model: cfg.checkpoint || S.model, vae: cfg.vae || 'Automatic', infotext, params, parent: null, fav: false, ref3d });
+        const ref = it.ref3d ? await inboxRef3d(it.name) : null;
+        // inbox.py saves any ControlNet map (type '3d', 'lineart', 'pose'...): 3D goes to ref3d, the rest to refmap.
+        const ref3d = ref && ref.type === '3d' ? ref : null, refmap = ref && ref.type !== '3d' ? ref : null;
+        await DB.put({ id: uid(), created: it.created, kind: 'api', blob, w, h, seed: cfg.seed ?? -1, model: cfg.checkpoint || S.model, vae: cfg.vae || 'Automatic', infotext, params, parent: null, fav: false, ref3d, refmap, tags: infotextTags(infotext) });
         if (infotext) known.add(infotext);
         done.push(it.name); added++;
       } catch (e) { console.warn('inbox import', it.name, e); }
@@ -3246,6 +3472,7 @@ function infotextToSettings(parsed) {
     loras: [...parsed.prompt.matchAll(LORA_RE)].map((m) => ({ name: m[1], weight: +m[2] })),
   };
   if (P.forge_couple === 'True') { const c = coupleFromInfotext(P, cfg.prompt); if (c) Object.assign(cfg, c); else cfg.coupleUnread = true; }
+  if (P['Anima separation regions']) { const c = sepFromInfotext(P); if (c) Object.assign(cfg, c); }
   const set = (key, v) => { if (v !== undefined && v !== '') cfg[key] = v; };
   set('steps', n('Steps')); set('cfg', n('CFG scale')); set('seed', n('Seed'));
   cfg.clip = n('Clip skip') ?? 1; // A1111 omits Clip skip when it is 1
@@ -3383,8 +3610,33 @@ function renderParams(dl, parsed, rec) {
   // Personajes por zona: one line per region (the scene prompt above is common to all).
   if (!parsed && rec?.params?.couple?.on) rec.params.couple.regions.forEach((rg, i) => add(`Zona ${i + 1}`, rg.prompt, 'big'));
   add('Negativo', parsed ? parsed.negative : rec?.params?.negative, 'big');
+  if (rec) addRefMap(dl, rec);
+  if (rec && !rec.pending && rec.id) addTagsRow(dl, rec);
   if (rec) add(rec.pending ? 'En cola desde' : 'Fecha', new Date(rec.created).toLocaleString());
   if (!dl.children.length) dl.append(el('dd', 'muted', 'Sin parámetros guardados.'));
+}
+/**
+ * "Mapa de referencia" row of the image details: thumbnail of the control map the image was made with (record field
+ * refmap, or ref3d for Maniquí 3D) plus type and strength; click opens the map full size in a new tab.
+ * Records from before 2026-12-15 (or without a Referencia) have none and get no row.
+ * @param {HTMLElement} dl  details list being filled by renderParams
+ * @param {object} rec  record of "Mis creaciones" / Sesión
+ */
+function addRefMap(dl, rec) {
+  const f = rec.refmap || rec.ref3d;
+  if (!(f?.map instanceof Blob)) return;
+  const type = rec.refmap ? rec.refmap.type : '3d';
+  const label = tr(CN_TYPES[type]?.label || 'Referencia');
+  dl.append(el('dt', '', esc(tr('Mapa de referencia'))));
+  const dd = el('dd', 'refmap');
+  // One object URL at a time: the details panel is repainted on every image change.
+  if (addRefMap.url) URL.revokeObjectURL(addRefMap.url);
+  const url = addRefMap.url = URL.createObjectURL(f.map);
+  const img = Object.assign(document.createElement('img'), { src: url, alt: label, title: tr('Abrir el mapa') });
+  img.onclick = () => window.open(url, '_blank');
+  const txt = document.createElement('small');
+  txt.textContent = label + (f.weight != null ? ` · ${f.weight}` : '') + (f.end != null && rec.refmap ? ` · ${tr('fin')} ${f.end}` : '');
+  dd.append(img, txt); dl.append(dd);
 }
 
 /* ======================================================================= video (Wan 2.2 I2V, Forge Neo) */
@@ -3555,6 +3807,7 @@ async function collectVideo(job, res, t0, base, vm) {
     id: uid(), created: Date.now(), kind: 'video', blob, poster, ext: (name.split('.').pop() || 'mp4').toLowerCase(),
     w: job.st.width, h: job.st.height, frames: vidRealFrames(job.st.vidFrames), seed,
     model: vm.low, vae: vm.vae, infotext: (info.infotexts || [])[0] || '', params: job.st, parent: null, fav: false,
+    tags: job.tags || [],
   };
   await DB.put(r);
   return [r];
@@ -3678,7 +3931,7 @@ function cnPick(arch = ckptArch()) {
   // A saved type the new architecture cannot run (e.g. '3d' after switching to SDXL) falls back to one it can.
   if (S.st && !S.cn[cnType()]) {
     const ok = Object.keys(CN_TYPES).find((k) => S.cn[k]);
-    if (ok) { S.st.cnType = ok; S.st.poseWeight = CN_TYPES[ok].weight; }
+    if (ok) { S.st.cnType = ok; S.st.poseWeight = CN_TYPES[ok].weight; S.st.poseEnd = null; }
   }
 }
 /**
@@ -3783,7 +4036,7 @@ function bindPose() {
   // Type chips: switching resets the strength slider to that type's default and refreshes the map preview.
   $$('#cn-type .chip').forEach((c) => c.onclick = () => {
     if (c.disabled || c.dataset.v === cnType()) return;
-    S.st.cnType = c.dataset.v; S.st.poseWeight = CN_TYPES[c.dataset.v].weight;
+    S.st.cnType = c.dataset.v; S.st.poseWeight = CN_TYPES[c.dataset.v].weight; S.st.poseEnd = null;
     syncUI(); persist(); if (S.pose) detectControl(S.pose);
   });
   $('#cn-sketch').onchange = (e) => { S.st.cnSketch = e.target.checked; syncUI(); persist(); if (S.pose) detectControl(S.pose); };
@@ -3850,7 +4103,7 @@ async function pickBankPose(it) {
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const blob = await r.blob();
     $('#posebank').hidden = true;
-    if (cnType() !== '3d') { S.st.cnType = '3d'; S.st.poseWeight = CN_TYPES['3d'].weight; persist(); }
+    if (cnType() !== '3d') { S.st.cnType = '3d'; S.st.poseWeight = CN_TYPES['3d'].weight; S.st.poseEnd = null; persist(); }
     await setPose(blob, `Banco: ${it.id} (${(it.acts || []).filter((a) => !PB_SKIP_ACTS.has(a)).join(', ') || 'pose'})`);
   } catch (e) { toast('No se pudo cargar la pose: ' + e.message, 'err'); }
 }
@@ -3887,7 +4140,7 @@ window.studioP3D = {
     const put = async (type, blob) => { if (blob) maps[mapKey({ ...S.st, cnType: type, cnSketch: false })] = { map: await blobToDataURL(blob), err: '', direct: true }; };
     await put('depth', depth); await put('pose', openpose);
     const want = S.cn['3d'] ? '3d' : cnType() === 'pose' && openpose ? 'pose' : 'depth';
-    if (cnType() !== want) { S.st.cnType = want; S.st.poseWeight = CN_TYPES[want].weight; persist(); }
+    if (cnType() !== want) { S.st.cnType = want; S.st.poseWeight = CN_TYPES[want].weight; S.st.poseEnd = null; persist(); }
     await setPose(map, 'Escena 3D', maps);
     if (!S.pose) return;
     S.pose.scene3d = scene;
@@ -4219,6 +4472,7 @@ function hxFindLora(c) {
 }
 
 async function hxApplyChar(c) {
+  if (c.sheet) { varApplySheet(c); return; } // ficha YAML: token @slug (variations.js)
   const l = hxFindLora(c);
   if (l) {
     if (!S.st.loras.some((x) => x.name === l.name)) {

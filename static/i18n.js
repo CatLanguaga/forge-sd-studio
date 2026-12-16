@@ -93,7 +93,13 @@ const EN = {
   'Fecha': 'Date', 'Siempre': 'Any time', 'Hoy': 'Today', 'Ayer': 'Yesterday', '7 días': '7 days', '30 días': '30 days', 'Tipo': 'Type', 'Limpiar filtros': 'Clear filters',
   'Aún no hay imágenes.': 'No images yet.', 'Todas las visibles': 'All visible', 'Ninguna': 'None',
   'Comparar las imágenes elegidas lado a lado (mín. 2, máx. 12)': 'Compare the chosen images side by side (min. 2, max. 12)', 'Comparar': 'Compare', 'Favorita': 'Favorite', 'Quitar favorita': 'Remove favorite',
-  'Borrar': 'Delete', 'Listo': 'Done', 'Todos los modelos': 'All models', 'Todas las LoRAs': 'All LoRAs', 'Seleccionar todo este día': 'Select this whole day',
+  'Borrar': 'Delete', 'Listo': 'Done', 'Todos los modelos': 'All models', 'Todas las LoRAs': 'All LoRAs', 'Todas las categorías': 'All categories', 'Sin categoría': 'Uncategorized', 'Categoría': 'Category', 'Categorías': 'Categories',
+  'para buscarlas en Mis creaciones': 'to find them in My creations', 'Ej.: retratos, pruebas de estilo': 'E.g.: portraits, style tests',
+  'Separadas por comas. Cada imagen que generes se guarda con estas categorías.': 'Comma-separated. Every image you generate is saved with these categories.',
+  '+ Categoría': '+ Category', '− Categoría': '− Category', 'Agregar esta categoría a las elegidas': 'Add this category to the chosen ones',
+  'Quitar esta categoría de las elegidas': 'Remove this category from the chosen ones', 'Filtrar por esta categoría': 'Filter by this category',
+  '+ categoría (Enter)': '+ category (Enter)', 'Escribí una categoría.': 'Type a category.', 'Ya tenían esa categoría.': 'They already had that category.',
+  'Ninguna tenía esa categoría.': 'None had that category.', '{0} con categoría «{1}».': '{0} tagged «{1}».', '{0} sin categoría «{1}».': '{0} untagged «{1}».', 'Seleccionar todo este día': 'Select this whole day',
   'Ninguna imagen coincide con los filtros.': 'No image matches the filters.', '{0} imágenes': '{0} images', 'Mostrando {0} de {1}': 'Showing {0} of {1}',
   'Elegí al menos 2 imágenes (los videos no se comparan)': 'Pick at least 2 images (videos cannot be compared)', 'Se comparan las primeras {0} de {1}': 'Comparing the first {0} of {1}',
   '1 seleccionada': '1 selected', '{0} seleccionadas': '{0} selected', 'Ya eran favoritas.': 'They were already favorites.', 'Ninguna era favorita.': 'None was a favorite.',
@@ -199,6 +205,9 @@ const EN = {
   'Desde PNG Info': 'From PNG Info', 'Parámetros copiados': 'Parameters copied',
 
   // ---- referencia (ControlNet types)
+  'Hasta cuándo guía': 'Guides until', 'Solo la pose': 'Pose only', 'Hasta el final': 'Until the end',
+  'Mapa de referencia': 'Reference map', 'Abrir el mapa': 'Open the map', 'fin': 'end',
+  'Parámetros y Referencia cargados.': 'Parameters and Reference loaded.',
   'Referencia': 'Reference', 'Pose': 'Pose', 'Profundidad': 'Depth', 'Líneas': 'Lines', 'Bordes': 'Edges', 'Es mi boceto': 'It is my sketch',
   'línea negra sobre fondo blanco: se usa tal cual, sin extraer líneas': 'black lines on white: used as is, no line extraction',
   'Imagen de referencia': 'Reference image', 'se copia la pose, el volumen o las líneas (según el tipo), no el personaje': 'copies the pose, volume or lines (depending on the type), not the character',
@@ -335,6 +344,12 @@ const EN = {
   // ---- characters by region (couple.js)
   'Personajes por zona: escribe la escena en el prompt principal.': 'Characters by region: write the scene in the main prompt.', 'Personajes por zona: la zona {0} está vacía.': 'Characters by region: region {0} is empty.', 'Personajes por zona no funciona con "Mantener personaje" (IP-Adapter). Apaga uno de los dos.': 'Characters by region does not work with "Keep character" (IP-Adapter). Turn one of them off.',
   'cada personaje en su parte de la imagen, sin mezclar rasgos': 'each character in their part of the image, without mixing traits', 'falta la extensión sd-forge-couple': 'the sd-forge-couple extension is missing', 'Falta la extensión sd-forge-couple.': 'The sd-forge-couple extension is missing.', 'Escena (común a todos)': 'Scene (shared by all)',
+  'Cajas': 'Boxes', 'Siluetas 3D': '3D silhouettes', 'Separación de cuerpos': 'Body separation', 'Más contacto': 'More contact', 'Menos fusión': 'Less fusion',
+  'Cajas: cada zona es una franja de la imagen (Forge Couple).': 'Boxes: each region is a strip of the image (Forge Couple).',
+  'Siluetas 3D (solo Anima): usa el mapa regional de la Escena 3D; zonas en orden izquierda → derecha.': '3D silhouettes (Anima only): uses the Escena 3D regional map; regions in left → right order.',
+  'Siluetas 3D (solo Anima): usa el mapa regional de la Escena 3D; zonas en orden arriba → abajo.': '3D silhouettes (Anima only): uses the Escena 3D regional map; regions in top → bottom order.',
+  'Siluetas 3D solo funciona con modelos Anima.': '3D silhouettes only work with Anima models.',
+  'Siluetas 3D necesita una Referencia de la Escena 3D (usa su mapa regional).': '3D silhouettes need an Escena 3D Reference (it uses its regional map).',
   'Zona {0}': 'Region {0}', 'izquierda': 'left', 'derecha': 'right', 'arriba': 'top', 'abajo': 'bottom', 'Solo este personaje: red hair, violet eyes, black dress, smug': 'Only this character: red hair, violet eyes, black dress, smug', 'Arrastra para cambiar el tamaño': 'Drag to resize',
   'Hace falta: escena BREAK personaje 1 BREAK personaje 2.': 'Required: scene BREAK character 1 BREAK character 2.', 'Prompt repartido. Revisa las zonas.': 'Prompt split. Check the regions.', 'Sin poner': 'Not placed', 'Escena': 'Scene', 'Mueve las palabras clave a esa zona. La LoRA sigue actuando en toda la imagen.': 'Moves the keywords to that region. The LoRA still acts on the whole image.', 'Trigger en': 'Trigger in',
 

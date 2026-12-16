@@ -71,6 +71,8 @@
           </label>
           <div id="couple-body" hidden>
             <p class="tip">Arriba va la <b>escena</b>: calidad, cuántas personas (<i>2girls</i>), acción, lugar y luz. En cada zona, solo ese personaje.</p>
+            <div class="chips" id="couple-method"><button type="button" class="chip" data-v="couple">Cajas</button><button type="button" class="chip" data-v="sep">Siluetas 3D</button></div>
+            <p class="tip" id="couple-method-tip"></p>
             <div class="couple-opts">
               <div class="chips" id="couple-dir"><button type="button" class="chip" data-v="cols">Columnas</button><button type="button" class="chip" data-v="rows">Filas</button></div>
               <div class="chips" id="couple-n"><button type="button" class="chip" data-n="2">2</button><button type="button" class="chip" data-n="3">3</button><button type="button" class="chip" data-n="4">4</button></div>
@@ -78,10 +80,15 @@
             <div class="couple-preview" id="couple-preview"></div>
             <div id="couple-regions"></div>
             <button class="link-btn" id="couple-break" type="button" title="escena BREAK personaje 1 BREAK personaje 2 BREAK lugar">Repartir desde BREAK</button>
-            <div class="field">
+            <div class="field" id="couple-bg-field">
               <div class="field-head"><span>Fuerza de la escena</span><input class="num" type="number"></div>
               <input type="range" id="couple-bg" min="0.1" max="1" step="0.05" data-def="0.3">
               <div class="range-ends"><span>Más separación</span><span>Más fondo común</span></div>
+            </div>
+            <div class="field" id="couple-self-field" hidden>
+              <div class="field-head"><span>Separación de cuerpos</span><input class="num" type="number"></div>
+              <input type="range" id="couple-self" min="0" max="1" step="0.05" data-def="0.85">
+              <div class="range-ends"><span>Más contacto</span><span>Menos fusión</span></div>
             </div>
           </div>
         </div>
@@ -181,6 +188,11 @@
                 <input type="range" id="pose-weight" min="0.3" max="1.3" step="0.05" data-def="0.9">
                 <div class="range-ends"><span>Orientativa</span><span>Exacta</span></div>
               </div>
+              <div class="field" title="Hasta qué parte de los pasos guía el mapa. Anima con mapa de pose: 0.2 = solo pose y cámara, el cuerpo sale de tu prompt (método B); 0.5 = también la silueta de la referencia (método A).">
+                <div class="field-head"><span>Hasta cuándo guía</span><input class="num" type="number"></div>
+                <input type="range" id="pose-end" min="0.1" max="1" step="0.05" data-def="0.9">
+                <div class="range-ends"><span>Solo la pose</span><span>Hasta el final</span></div>
+              </div>
               <div id="ipa-wrap" hidden>
                 <label class="switch-row" id="ipa-row">
                   <span class="sw-text"><b>Mantener personaje de la imagen base</b><small id="ipa-hint">IP-Adapter: genera de cero con el personaje de la base en esta pose</small></span>
@@ -249,6 +261,13 @@
             <button class="icon-btn" id="seed-random" type="button" title="Aleatoria"><span data-icon="dice"></span></button>
           </div>
           <small class="help">Misma seed + mismos ajustes = misma imagen. Fíjala para probar cambios del prompt.</small>
+        </div>
+
+        <!-- categorías: studio.js S.st.tags → enqueue → r.tags of every image of the job -->
+        <div class="block">
+          <div class="block-head"><span class="label">Categorías</span><span class="hint">para buscarlas en Mis creaciones</span></div>
+          <input type="text" id="gen-tags" list="tag-list" placeholder="Ej.: retratos, pruebas de estilo" autocomplete="off">
+          <small class="help">Separadas por comas. Cada imagen que generes se guarda con estas categorías.</small>
         </div>
 
         <!-- advanced -->
@@ -475,6 +494,7 @@
       <input type="search" id="gf-q" placeholder="Buscar en el prompt…" autocomplete="off">
       <select id="gf-model" title="Modelo usado"></select>
       <select id="gf-lora" title="LoRA usada"></select>
+      <select id="gf-tag" title="Categoría"></select>
       <div class="chip-toggle" id="gf-origin" role="group" aria-label="Origen">
         <button type="button" class="chip" data-v="all">Todas</button>
         <button type="button" class="chip" data-v="studio" title="Generadas desde Studio o subidas">Mías</button>
@@ -493,6 +513,7 @@
       </span>
     </div>
     <div id="gallery"></div>
+    <datalist id="tag-list"></datalist>
     <div class="empty" id="gallery-empty" hidden><p>Aún no hay imágenes.</p></div>
     <!-- Bulk actions, shown in "Seleccionar" mode -->
     <div class="sel-bar" id="sel-bar" hidden>
@@ -504,6 +525,12 @@
       <button class="ghost-btn" id="sel-compare" type="button" data-needs-sel title="Comparar las imágenes elegidas lado a lado (mín. 2, máx. 12)"><span data-icon="grid"></span> Comparar</button>
       <button class="ghost-btn" id="sel-fav" type="button" data-needs-sel><span data-icon="star"></span> Favorita</button>
       <button class="ghost-btn" id="sel-unfav" type="button" data-needs-sel>Quitar favorita</button>
+      <!-- Categorías in bulk: studio.js bulkTags -->
+      <span class="sel-tags">
+        <input type="text" id="sel-tag-in" list="tag-list" placeholder="Categoría" autocomplete="off">
+        <button class="ghost-btn" id="sel-tag-add" type="button" data-needs-sel title="Agregar esta categoría a las elegidas">+ Categoría</button>
+        <button class="ghost-btn" id="sel-tag-del" type="button" data-needs-sel title="Quitar esta categoría de las elegidas">− Categoría</button>
+      </span>
       <button class="ghost-btn danger" id="sel-delete" type="button" data-needs-sel>Borrar</button>
       <button class="ghost-btn" id="sel-cancel" type="button">Listo</button>
     </div>
@@ -600,6 +627,7 @@
       <button class="ghost-btn" data-improve="refine" type="button">Refinar detalles</button>
       <button class="ghost-btn" data-improve="fix" type="button" id="lb-fix">Arreglar caras/manos</button>
       <button class="ghost-btn" id="lb-zone" type="button" title="Marca una parte de la imagen y describe qué quieres ahí">Editar zona</button>
+      <button class="ghost-btn" id="lb-vary" type="button" hidden title="Misma seed: cambia un wildcard o {a|b} de la plantilla por otros valores">Variar…</button>
       <button class="ghost-btn" id="lb-addchar" type="button" title="Dibuja a otra persona al lado o al fondo sin tocar el resto">Agregar personaje</button>
       <div class="variation">
         <button class="ghost-btn" data-improve="variation" type="button">Variación</button>
@@ -910,6 +938,7 @@
 <script src="i18n.js"></script>
 <script src="couple.js"></script>
 <script src="studio.js"></script>
+<script src="variations.js"></script>
 <!-- Escena 3D (pose3d.js): ES module + vendored three.js (MIT) and CC0 mannequins in vendor/. -->
 <script type="importmap">{ "imports": { "three": "./vendor/three/three.module.js", "three/addons/": "./vendor/three/addons/" } }</script>
 <script type="module" src="pose3d.js"></script>

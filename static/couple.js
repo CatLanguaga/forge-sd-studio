@@ -35,11 +35,28 @@ function coupleScript(mapping) {
   return { 'forge couple': { args: [true, false, 'Advanced', '', 'Horizontal', 'None', 0.5, mapping, 'off', false, true, null, null, null, null, null, null] } };
 }
 
+/**
+ * alwayson_scripts entry of Anima Separation (extensions/sd-forge-anima-separation), the "Siluetas 3D" method.
+ * Instead of boxes it uses the Escena 3D regional map (one flat colour per person): each person's pixels only read
+ * their own region text, and early in the sampling the bodies do not mix (fewer fused bodies in contact poses).
+ * @param {string} regional  regional map as data URL (S.pose.regional or the record's ref3d.regional)
+ * @param {'cols'|'rows'} dir  regions are matched to the people left to right (cols) or top to bottom (rows)
+ * @param {number} self  body separation strength (0-1)
+ * Args: enabled, regional, colors, masks, self_strength, self_until, self_blocks, cross_strength, cross_mode,
+ * contact_mix, encoder_mask, uncond_self. See docs/FORGE_API.md.
+ */
+function sepScript(regional, dir, self) {
+  return { 'anima separation': { args: [true, regional, dir === 'rows' ? 'auto-tb' : 'auto-lr', '', self, 0.1, 'all', 1, 'block', 0, false, true] } };
+}
+
 /* ======================================================================= Personajes por zona: data */
 const COUPLE_BG = 0.3; // scene weight: tested with the scene repeated in every region
-const coupleDefault = () => ({ on: false, dir: 'cols', sizes: [0.5, 0.5], regions: [{ prompt: '' }, { prompt: '' }], bg: COUPLE_BG });
-/** Active couple settings of a snapshot, or null (off, or extension not installed). */
-const coupleOf = (st) => (S.hasCouple && st.couple?.on ? st.couple : null);
+const SEP_SELF = 0.85; // Siluetas 3D: default body separation (Region Genie default)
+const coupleDefault = () => ({ on: false, method: 'couple', dir: 'cols', sizes: [0.5, 0.5], regions: [{ prompt: '' }, { prompt: '' }], bg: COUPLE_BG, self: SEP_SELF });
+/** True when the snapshot uses the "Siluetas 3D" method (Anima Separation) instead of Couple boxes. */
+const coupleIsSep = (st) => st.couple?.method === 'sep';
+/** Active couple settings of a snapshot, or null (off, or the extension of its method is not installed). */
+const coupleOf = (st) => (st.couple?.on && (coupleIsSep(st) ? S.hasSep : S.hasCouple) ? st.couple : null);
 
 /**
  * Prompt lines sent to the extension: [scene, scene + region 1, scene + region 2...].
@@ -48,7 +65,18 @@ const coupleOf = (st) => (S.hasCouple && st.couple?.on ? st.couple : null);
  */
 function couplePieces(st) {
   const scene = coupleFlat(st.prompt);
+  // Siluetas 3D: the scene is shared by every token, so it is not repeated in the regions.
+  if (coupleIsSep(st)) return [scene, ...st.couple.regions.map((r) => coupleFlat(r.prompt))];
   return [scene, ...st.couple.regions.map((r) => joinTags(scene, coupleFlat(r.prompt)))];
+}
+/**
+ * Prompt text of the regions: Couple wants one line per region, Anima Separation "scene ADDREGION char 1 ADDREGION
+ * char 2". plain: Siluetas 3D without a regional map (e.g. an old image): everything joined, no ADDREGION.
+ */
+function coupleJoin(st, plain = false) {
+  const pcs = couplePieces(st);
+  if (!coupleIsSep(st)) return pcs.join('\n');
+  return plain ? joinTags(...pcs) : pcs.join('\nADDREGION ');
 }
 /** Boxes matching couplePieces(): full image first, then the columns / rows. */
 function coupleMapping(c) {
@@ -59,8 +87,16 @@ function coupleMapping(c) {
   });
   return map;
 }
-/** alwayson_scripts fragment for a settings snapshot ({} when couple is off). */
-const coupleArgs = (st) => { const c = coupleOf(st); return c ? coupleScript(coupleMapping(c)) : {}; };
+/**
+ * alwayson_scripts fragment for a settings snapshot ({} when couple is off).
+ * @param {string|null} [regional]  Siluetas 3D: the regional map to use (default: the active Referencia's).
+ *   Without one the fragment is {} and the prompt must be built with coupleJoin(st, true).
+ */
+const coupleArgs = (st, regional = S.pose?.regional) => {
+  const c = coupleOf(st); if (!c) return {};
+  if (coupleIsSep(st)) return regional ? sepScript(regional, c.dir, c.self ?? SEP_SELF) : {};
+  return coupleScript(coupleMapping(c));
+};
 /** Extra override_settings: ADetailer must visit the faces left to right to match coupleAdPrompt(). */
 const coupleOverride = (st) => (S.hasAD && coupleOf(st)?.dir === 'cols' ? { ad_bbox_sortby: 'Position (left to right)' } : {});
 
@@ -86,8 +122,28 @@ function coupleError(st, route) {
   const empty = c.regions.findIndex((r) => !r.prompt.trim());
   if (empty >= 0) return `Personajes por zona: la zona ${empty + 1} está vacía.`;
   // IP-Adapter splits the attention batch by cond/uncond and the extension changes that batch.
+  if (coupleIsSep(st)) {
+    if (ckptArch() !== 'anima') return 'Siluetas 3D solo funciona con modelos Anima.';
+    if (route === 'none' || !S.pose?.regional) return 'Siluetas 3D necesita una Referencia de la Escena 3D (usa su mapa regional).';
+    return '';
+  }
   if (route === 'char') return 'Personajes por zona no funciona con "Mantener personaje" (IP-Adapter). Apaga uno de los dos.';
   return '';
+}
+
+/**
+ * Rebuild scene + regions from an infotext written by Anima Separation ("Anima separation regions" holds the
+ * original "scene ADDREGION char 1 ADDREGION char 2" prompt).
+ * @returns {{prompt: string, couple: object}|null}
+ */
+function sepFromInfotext(P) {
+  const raw = P['Anima separation regions']; if (!raw) return null;
+  const parts = raw.replace(LORA_RE, '').split(/\s*\bADDREGION\b\s*/).map((x) => x.trim().replace(/^,\s*|\s*,$/g, ''));
+  if (parts.length < 3 || parts.length > 5) return null;
+  const m = String(P['Anima separation'] || '').match(/self ([\d.]+)/);
+  const n = parts.length - 1;
+  return { prompt: parts[0], couple: { ...coupleDefault(), on: true, method: 'sep', regions: parts.slice(1).map((prompt) => ({ prompt })),
+    sizes: Array(n).fill(Math.round(1000 / n) / 1000), self: m ? +m[1] : SEP_SELF } };
 }
 
 /**
@@ -129,17 +185,26 @@ function coupleSetCount(n) {
 
 /** Paint the block from S.st.couple (called by syncUI). */
 function renderCouple() {
-  const c = coupleState(), on = !!coupleOf(S.st);
-  $('#couple-on').checked = on; $('#couple-on').disabled = !S.hasCouple;
-  $('#couple-row').classList.toggle('disabled', !S.hasCouple);
-  $('#couple-hint').textContent = S.hasCouple ? 'cada personaje en su parte de la imagen, sin mezclar rasgos' : 'falta la extensión sd-forge-couple';
+  const c = coupleState(), any = S.hasCouple || S.hasSep;
+  // a method whose extension is missing falls back to the other one
+  if (coupleIsSep(S.st) && !S.hasSep && S.hasCouple) c.method = 'couple';
+  if (!coupleIsSep(S.st) && !S.hasCouple && S.hasSep) c.method = 'sep';
+  const on = !!coupleOf(S.st), sep = coupleIsSep(S.st);
+  $('#couple-on').checked = on; $('#couple-on').disabled = !any;
+  $('#couple-row').classList.toggle('disabled', !any);
+  $('#couple-hint').textContent = any ? 'cada personaje en su parte de la imagen, sin mezclar rasgos' : 'falta la extensión sd-forge-couple';
   $('#couple-body').hidden = !on;
   $('#prompt-label').textContent = on ? 'Escena (común a todos)' : 'Prompt';
   if (!on) return;
+  $$('#couple-method button').forEach((b) => { b.classList.toggle('active', b.dataset.v === (c.method || 'couple')); b.disabled = b.dataset.v === 'sep' ? !S.hasSep : !S.hasCouple; });
+  $('#couple-method-tip').textContent = sep
+    ? (c.dir === 'cols' ? 'Siluetas 3D (solo Anima): usa el mapa regional de la Escena 3D; zonas en orden izquierda → derecha.' : 'Siluetas 3D (solo Anima): usa el mapa regional de la Escena 3D; zonas en orden arriba → abajo.')
+    : 'Cajas: cada zona es una franja de la imagen (Forge Couple).';
   $$('#couple-dir button').forEach((b) => b.classList.toggle('active', b.dataset.v === c.dir));
   $$('#couple-n button').forEach((b) => b.classList.toggle('active', +b.dataset.n === c.regions.length));
-  setRange('couple-bg', c.bg);
-  renderCouplePreview();
+  $('#couple-preview').hidden = sep; $('#couple-bg-field').hidden = sep; $('#couple-self-field').hidden = !sep;
+  setRange('couple-bg', c.bg); setRange('couple-self', c.self ?? SEP_SELF);
+  if (!sep) renderCouplePreview();
   const box = $('#couple-regions'); box.innerHTML = '';
   c.regions.forEach((r, i) => {
     const f = el('div', 'couple-region r' + i, `<span class="mini-label">Zona ${i + 1}${coupleSide(c, i)}</span>`);
@@ -204,6 +269,8 @@ function bindCouple() {
   $$('#couple-dir button').forEach((b) => b.onclick = () => { coupleState().dir = b.dataset.v; syncUI(); persist(); });
   $$('#couple-n button').forEach((b) => b.onclick = () => { coupleSetCount(+b.dataset.n); syncUI(); persist(); });
   $('#couple-bg').addEventListener('input', (e) => { coupleState().bg = +e.target.value; paintRange(e.target); persist(); });
+  $$('#couple-method button').forEach((b) => b.onclick = () => { coupleState().method = b.dataset.v; syncUI(); persist(); });
+  $('#couple-self').addEventListener('input', (e) => { coupleState().self = +e.target.value; paintRange(e.target); persist(); });
   $('#couple-break').onclick = () => {
     const r = coupleSplitBreak(S.st.prompt);
     if (!r) { toast('Hace falta: escena BREAK personaje 1 BREAK personaje 2.', 'err'); return; }

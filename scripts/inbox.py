@@ -13,8 +13,14 @@ afuera. Este modulo cierra ese hueco en dos partes:
 2. ``register(app)``: rutas que Studio usa para importarlas y luego borrarlas:
      GET  /studio/api/inbox              -> [{name, created, size}] (mas viejas primero)
      GET  /studio/api/inbox/file?name=   -> bytes del PNG
-     GET  /studio/api/inbox/ref3d?name=  -> mapa Maniqui 3D del job (si lo tuvo), ver _ref3d_from_job
+     GET  /studio/api/inbox/ref3d?name=  -> mapa de Referencia del job (Maniqui 3D, lineas, pose...;
+                                           campo "type"), ver _refmap_from_job
      POST /studio/api/inbox/ack          -> {"names": [...]} borra esos archivos (y su .ref3d.json)
+
+Categorias ("Studio tags"): un cliente de la API puede etiquetar lo que genera para filtrarlo en
+"Mis creaciones" mandando ``"alwayson_scripts": {"Studio Inbox": {"args": ["retratos, pruebas"]}}``.
+``StudioInboxScript.process`` las normaliza (``norm_tags``) y las escribe en el infotext como
+``Studio tags: retratos, pruebas``; el importador del front las lee de ahi (``infotextTags``).
 
 Studio tambien genera por la API, asi que sus propias imagenes caen aca; el importador del
 front las descarta comparando el infotext con lo que ya tiene en IndexedDB.
@@ -40,6 +46,25 @@ try:  # solo existe dentro de Forge; fuera (tests, import suelto) el modulo sigu
     from modules import scripts as _scripts
 except Exception:  # pragma: no cover
     _scripts = None
+
+
+def norm_tags(raw) -> list[str]:
+    """Normaliza etiquetas de "Mis creaciones" (misma regla que ``normTags`` en studio.js).
+
+    @param raw: string separado por comas, lista de strings o ``None``.
+    @return: etiquetas en minusculas, sin espacios repetidos, de hasta 40 caracteres, sin vacias ni
+        duplicadas, en el orden en que llegaron. Las comas no pueden ir dentro de una etiqueta (son el
+        separador en el infotext).
+    """
+    if raw is None:
+        return []
+    items = raw.split(",") if isinstance(raw, str) else [str(x) for x in raw]
+    out = []
+    for t in items:
+        t = re.sub(r"\s+", " ", t.replace(",", " ")).strip().lower()[:40].strip()
+        if t and t not in out:
+            out.append(t)
+    return out
 
 
 def _save_png(image, infotext: str) -> str:
@@ -95,16 +120,39 @@ def _img_dataurl(img):
         return None
 
 
-def _ref3d_from_job(p):
-    """Mapa Maniqui 3D de un job de API, para que "Reusar parametros" de Studio lo recupere.
+def _cn_type(model: str) -> str:
+    """Tipo de Referencia de Studio (CN_TYPES en studio.js) a partir del nombre del modelo ControlNet.
 
-    Busca en los argumentos del script ControlNet la unidad activa con modelo ``*3dpose*``
-    (anima_3dpose_outline_7000) y, si hay, la ``*regional*`` (anima_regional_4335).
-    Las unidades llegan como dict (API) o ``ControlNetUnit``.
+    @param model: nombre del modelo de la unidad (p. ej. ``anima-lllite-any-test-like-v2``).
+    @return: ``'3d'``, ``'lineart'``, ``'pose'``, ``'depth'`` o ``'canny'``. Lo que no se reconoce cuenta como
+        ``'lineart'``: los LLLite de Anima que no son pose/profundidad (any-test, PiDi) reciben mapas de lineas.
+    """
+    m = (model or "").lower()
+    if "3dpose" in m:
+        return "3d"
+    for key, typ in (("any-test", "lineart"), ("lineart", "lineart"), ("pose", "pose"),
+                     ("depth", "depth"), ("canny", "canny")):
+        if key in m:
+            return typ
+    return "lineart"
+
+
+def _refmap_from_job(p):
+    """Mapa de Referencia de un job de API, para que "Mis creaciones" lo guarde con la imagen.
+
+    Recorre los argumentos del script ControlNet (las unidades llegan como dict desde la API o como
+    ``ControlNetUnit``) y elige:
+
+    - la unidad activa con modelo ``*3dpose*`` (Maniqui 3D) y, si hay, la ``*regional*``: mismo formato de
+      siempre + ``"type": "3d"`` (lo usan "Mantener pose" y Siluetas en studio.js);
+    - si no hay 3D, la primera unidad activa que no sea IP-Adapter ni tile (p. ej. el LLLite de lineart o
+      PiDi de la skill anima-poses): ``{"map", "type", "weight", "end", "model"}``.
+
+    Se guarda la imagen que recibio la unidad: en los mapas ya hechos (modulo ``None``) es el mapa tal cual.
 
     @param p: StableDiffusionProcessing del job.
-    @return: ``{"map", "regional", "weight"}`` (data URLs) o ``None`` si el job no uso mapa 3D.
-        La escena 3D (JSON) no viaja por la API, asi que no se guarda.
+    @return: dict con data URLs, o ``None`` si el job no uso ControlNet. La escena 3D (JSON) no viaja por la
+        API, asi que no se guarda.
     """
     runner = getattr(p, "scripts", None)
     units = []
@@ -118,14 +166,29 @@ def _ref3d_from_job(p):
     g = lambda u, k: u.get(k) if isinstance(u, dict) else getattr(u, k, None)
     on = [u for u in units if g(u, "enabled")]
     pose = next((u for u in on if "3dpose" in str(g(u, "model") or "").lower()), None)
-    if pose is None:
+    if pose is not None:
+        m = _img_dataurl(g(pose, "image"))
+        if not m:
+            return None
+        reg = next((u for u in on if "regional" in str(g(u, "model") or "").lower()), None)
+        return {"type": "3d", "map": m,
+                "regional": _img_dataurl(g(reg, "image")) if reg is not None else None,
+                "weight": float(g(pose, "weight") or 1.0)}
+    skip = ("ip-adapter", "ipadapter", "ip_adapter", "tile", "regional")
+    unit = next((u for u in on if not any(k in str(g(u, "model") or "").lower() for k in skip)), None)
+    if unit is None:
         return None
-    m = _img_dataurl(g(pose, "image"))
+    m = _img_dataurl(g(unit, "image"))
     if not m:
         return None
-    reg = next((u for u in on if "regional" in str(g(u, "model") or "").lower()), None)
-    return {"map": m, "regional": _img_dataurl(g(reg, "image")) if reg is not None else None,
-            "weight": float(g(pose, "weight") or 1.0)}
+    model = str(g(unit, "model") or "")
+    end = g(unit, "guidance_end")
+    return {"type": _cn_type(model), "map": m, "weight": float(g(unit, "weight") or 1.0),
+            "end": float(end) if end is not None else 1.0, "model": model}
+
+
+# Nombre viejo (antes solo Maniqui 3D); se deja por si algun script externo lo importa.
+_ref3d_from_job = _refmap_from_job
 
 
 def capture(p, processed) -> int:
@@ -146,9 +209,9 @@ def capture(p, processed) -> int:
     first = int(getattr(processed, "index_of_first_image", 0) or 0)
     saved = 0
     try:
-        ref3d = _ref3d_from_job(p)
+        ref3d = _refmap_from_job(p)
     except Exception as exc:  # el mapa es un extra: nunca perder la imagen por esto
-        print(f"[sd-studio] inbox: no se pudo leer el mapa 3D del job: {exc}", flush=True)
+        print(f"[sd-studio] inbox: no se pudo leer el mapa de referencia del job: {exc}", flush=True)
         ref3d = None
     for i in range(first, len(images)):
         try:
@@ -179,8 +242,25 @@ if _scripts is not None:
             return _scripts.AlwaysVisible
 
         def ui(self, is_img2img):
-            """Sin controles: no agrega argumentos al job."""
-            return []
+            """Un solo campo oculto: las etiquetas ("Studio tags") del job.
+
+            Hace falta un componente aunque no se vea: la API (modules/api/api.py, init_script_args)
+            solo copia ``alwayson_scripts["Studio Inbox"]["args"]`` hasta ``args_to - args_from``, y con
+            cero componentes descartaria el argumento.
+            """
+            import gradio as gr
+            return [gr.Textbox(value="", visible=False, label="Studio tags")]
+
+        def process(self, p, tags="", *args):
+            """Antes de generar: escribe las etiquetas en el infotext (``Studio tags: a, b``).
+
+            @param p: StableDiffusionProcessing del job.
+            @param tags: etiquetas separadas por comas (o lista); vacio = no agrega nada.
+            Va en ``process`` y no en ``postprocess`` porque el infotext se arma durante la generacion.
+            """
+            clean = norm_tags(tags)
+            if clean:
+                p.extra_generation_params["Studio tags"] = ", ".join(clean)
 
         def postprocess(self, p, processed, *args):
             """Al terminar la generacion (antes de responder al cliente) guarda las imagenes."""
@@ -204,7 +284,7 @@ def _safe_path(name: str) -> str:
 def _list() -> list[dict]:
     """Archivos PNG pendientes del inbox, mas viejos primero.
 
-    @return: ``[{"name", "created" (epoch ms, mtime), "size", "ref3d" (trae mapa 3D)}]``.
+    @return: ``[{"name", "created" (epoch ms, mtime), "size", "ref3d" (trae mapa de referencia)}]``.
     """
     if not os.path.isdir(INBOX_DIR):
         return []
@@ -270,7 +350,7 @@ def register(app) -> None:
 
     @app.get("/studio/api/inbox/ref3d")
     async def inbox_ref3d(name: str):
-        """Mapa Maniqui 3D guardado junto a un PNG del inbox (``<png>.ref3d.json``)."""
+        """Mapa de Referencia guardado junto a un PNG del inbox (``<png>.ref3d.json``; ``type`` dice cual)."""
         try:
             path = _safe_path(name)[:-4] + ".ref3d.json"
         except ValueError:

@@ -62,10 +62,15 @@ LORA_NAMES_FILE = os.path.join(EXT_DIR, "lora_names.json")  # display names only
 RELAUNCH_SCRIPT = os.path.join(EXT_DIR, "relaunch.py")
 RELAUNCH_JOB = os.path.join(EXT_DIR, "relaunch_job.json")
 SERVER_LOG = os.path.join(EXT_DIR, "server.log")  # output of servers started by a checkpoint switch
+FORGE_ROOT = os.path.dirname(os.path.dirname(EXT_DIR))
 CHARACTERS_CANDIDATES = [
     os.path.join(EXT_DIR, "characters.json"),
-    os.path.join(os.path.dirname(os.path.dirname(EXT_DIR)), "extras", "gen", "characters.json"),
+    os.path.join(FORGE_ROOT, "extras", "gen", "characters.json"),
 ]
+# Fichas de personaje y wildcards: datos del usuario, viven en la raíz de Forge (fuera de la extensión,
+# que es un repo público). Las fichas YAML las comparte la skill anima-poses; formato en characters/*.yaml.
+CHARACTERS_DIR = os.path.join(FORGE_ROOT, "characters")
+WILDCARDS_DIR = os.path.join(FORGE_ROOT, "wildcards")
 PREVIEW_EXTS = [".preview.png", ".preview.jpg", ".preview.jpeg", ".preview.webp", ".png", ".jpg", ".jpeg", ".webp"]
 
 LORA_TRIGGERS_FILE = os.path.join(EXT_DIR, "lora_triggers.json")  # triggers curados / elegidos por el usuario
@@ -489,6 +494,69 @@ def _characters_data():
     except Exception as exc:
         print(f"[sd-studio] characters.json ilegible: {exc}", flush=True)
         return {}, path
+
+
+def _character_sheets():
+    """Fichas YAML de CHARACTERS_DIR (una por personaje, nombre de archivo = slug).
+
+    Cada ficha trae prosa para Anima (identidad, ropa, futa_txt, neg) y, opcional, `tags` para
+    Illustrious/NoobAI (trigger, identidad, cuerpo, ropa, futa, neg) y `loras` [{name, weight, base}].
+    Devuelve lista de (slug, dict). Una ficha ilegible se salta con aviso en consola.
+    """
+    if not os.path.isdir(CHARACTERS_DIR):
+        return []
+    try:
+        import yaml
+    except ImportError:
+        print("[sd-studio] PyYAML no instalado: fichas de personaje desactivadas", flush=True)
+        return []
+    out = []
+    for fn in sorted(os.listdir(CHARACTERS_DIR)):
+        if not fn.endswith((".yaml", ".yml")):
+            continue
+        try:
+            with open(os.path.join(CHARACTERS_DIR, fn), "r", encoding="utf-8") as f:
+                data = yaml.safe_load(f) or {}
+            if isinstance(data, dict):
+                out.append((os.path.splitext(fn)[0], data))
+        except Exception as exc:
+            print(f"[sd-studio] ficha ilegible {fn}: {exc}", flush=True)
+    return out
+
+
+def _wildcard_list():
+    """Nombres de los wildcards ("fondos/noche"), sin extensión ni sufijo .anima. Ordenados.
+
+    Un nombre aparece una sola vez aunque tenga variante .anima.txt; `anima` dice si la tiene.
+    """
+    found = {}
+    if not os.path.isdir(WILDCARDS_DIR):
+        return []
+    for dirpath, _dirs, files in os.walk(WILDCARDS_DIR):
+        for fn in files:
+            if not fn.endswith(".txt"):
+                continue
+            rel = os.path.relpath(os.path.join(dirpath, fn), WILDCARDS_DIR).replace("\\", "/")[:-4]
+            is_anima = rel.endswith(".anima")
+            name = rel[:-6] if is_anima else rel
+            found.setdefault(name, {"name": name, "anima": False, "base": False})
+            found[name]["anima" if is_anima else "base"] = True
+    return [found[k] for k in sorted(found)]
+
+
+def _wildcard_read(name, variant=""):
+    """Opciones de wildcards/<name>[.<variant>].txt: una por línea, '#' comenta, vacías fuera.
+
+    Devuelve lista o None si el archivo no existe. Lanza ValueError si el nombre sale de la carpeta.
+    """
+    base = os.path.realpath(WILDCARDS_DIR)
+    path = os.path.realpath(os.path.join(WILDCARDS_DIR, name + (f".{variant}" if variant else "") + ".txt"))
+    if not path.startswith(base + os.sep):
+        raise ValueError("wildcard fuera de la carpeta")
+    if not os.path.isfile(path):
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        return [ln.strip() for ln in f if ln.strip() and not ln.lstrip().startswith("#")]
 
 
 def _lora_index():
@@ -1332,8 +1400,62 @@ def on_app_started(_demo, app: FastAPI):
                 "lora": lora_name or alias,
                 "present": bool(lora_name),
             })
+        # Fichas YAML (characters/<slug>.yaml): token @slug en el prompt, se expande en el navegador
+        # (static/variations.js) a tags o prosa según el modelo activo.
+        sheets = _character_sheets()
+        for slug, c in sheets:
+            tags = c.get("tags") if isinstance(c.get("tags"), dict) else {}
+            loras = []
+            for l in c.get("loras") or []:
+                if not isinstance(l, dict) or not l.get("name"):
+                    continue
+                # Solo se quita una extensión de modelo real: "Jane-Doe.V-1.0" no tiene extensión.
+                stem = re.sub(r"\.(safetensors|ckpt|pt)$", "", os.path.basename(str(l["name"])), flags=re.I)
+                real = index.get(stem) or ""
+                loras.append({"name": real or str(l["name"]), "weight": float(l.get("weight", 0.85)),
+                              "base": str(l.get("base") or ""), "present": bool(real)})
+            first = loras[0] if loras else None
+            items.append({
+                "key": slug, "slug": slug, "sheet": True,
+                "name": str(c.get("nombre") or slug),
+                "group": str(c.get("serie") or "OC").title(),
+                "base": first["base"] if first else ("illustrious + anima" if tags else "anima"),
+                "trigger": str(tags.get("trigger") or ""),
+                "lora": first["name"] if first else "",
+                "present": bool(first and first["present"]) or not loras,
+                "loras": loras,
+                "tags": tags,
+                "prosa": {"identidad": str(c.get("identidad") or "").strip(), "persona": str(c.get("persona") or ""),
+                          "serie": str(c.get("serie") or ""), "futa": str(c.get("futa_txt") or ""),
+                          "neg": str(c.get("neg") or "")},
+                "ropa": c.get("ropa") if isinstance(c.get("ropa"), dict) else {},
+            })
         items.sort(key=lambda x: (x["group"], x["name"].lower()))
-        return {"characters": items, "source": path, "count": len(items)}
+        return {"characters": items, "source": path or (CHARACTERS_DIR if sheets else None), "count": len(items)}
+
+    @app.get("/studio/api/wildcards")
+    async def list_wildcards():
+        """Wildcards de <raíz Forge>/wildcards: [{name, anima, base}] (anima = tiene variante .anima.txt)."""
+        return {"wildcards": _wildcard_list(), "dir": WILDCARDS_DIR}
+
+    @app.get("/studio/api/wildcards/{name:path}")
+    async def get_wildcard(name: str, arch: str = ""):
+        """Opciones de un wildcard. Con arch=anima devuelve la variante .anima.txt si existe.
+
+        Respuesta: {name, variant, options}. 404 si no existe; 400 si el nombre sale de la carpeta.
+        """
+        try:
+            opts, variant = None, ""
+            if arch:
+                opts = _wildcard_read(name, arch)
+                variant = arch if opts is not None else ""
+            if opts is None:
+                opts = _wildcard_read(name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if opts is None:
+            raise HTTPException(status_code=404, detail=f"wildcard no encontrado: __{name}__")
+        return {"name": name, "variant": variant, "options": opts}
 
     @app.get("/studio/api/lora-tags")
     async def all_lora_tags():
