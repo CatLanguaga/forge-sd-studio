@@ -245,6 +245,11 @@
             <input type="checkbox" class="switch" id="enhance-hires">
           </label>
           <label class="field vae-field">VAE Model<select id="vae-select"></select><small class="help">Solo para esta generación. Automático = el que trae el modelo.</small></label>
+          <label class="field te-field" id="te-field" hidden>Text encoder<select id="te-select"></select><small class="help" id="te-help">Archivos de models/text_encoder que sirven para este modelo. (?) = no se pudo confirmar.</small></label>
+          <label class="switch-row" id="qwen35-row" hidden>
+            <span class="sw-text"><b>Qwen3.5 4B (Anima 3.8B)</b><small id="qwen35-hint">encoder extra del 3.8B; apagado = solo el text encoder de arriba</small></span>
+            <input type="checkbox" class="switch" id="qwen35">
+          </label>
         </div>
 
         <!-- count -->

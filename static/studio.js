@@ -231,6 +231,7 @@ const DEFAULTS = {
   sampler: 'DPM++ 2M', scheduler: 'Karras', steps: 28, cfg: 6, clip: 2,
   hires: true, hrScale: 1.5, hrDenoise: 0.35, hrSteps: 14, hrUpscaler: '', adetailer: false, adDenoise: 0.4, adConfidence: 0.3,
   subseed: -1, subseedStrength: 0, loras: [], vae: 'Automatic',
+  te: 'Automatic', qwen35: true, // text encoder module (Neo) and Anima 3.8B's extra Qwen3.5 4B encoder
   couple: null, // Personajes por zona (couple.js coupleDefault); null and not an object: DEFAULTS is copied shallowly
   baseDenoise: 0.45, baseMode: 'edit', baseSize: 'image', baseFit: 1,
   poseWeight: 0.9, ipaOn: true, ipaWeight: 0.7, // Referencia (ControlNet unit strength / IP-Adapter)
@@ -349,6 +350,7 @@ function syncUI() {
   $('#enhance-hires-row').classList.toggle('disabled', i2i);
   $('#enhance-hires-hint').textContent = i2i ? 'no aplica con imagen base (img2img)' : 'genera más grande y re-detalla';
   setSel('#vae-select', st.vae);
+  syncTeUI();
   $('#hires-fields').hidden = !st.hires; $('#ad-fields').hidden = !st.adetailer;
   $('#hires-off-note').hidden = st.hires; $('#ad-off-note').hidden = st.adetailer;
   $('#ad-wrap').hidden = !S.hasAD;
@@ -445,6 +447,8 @@ function bindInputs() {
   $('#enhance-hires').onchange = (e) => { S.st.hires = e.target.checked; reconcileQuality(); syncUI(); persist(); };
   $('#face-fix').onchange = (e) => { S.st.adetailer = e.target.checked; reconcileQuality(); syncUI(); persist(); };
   $('#vae-select').onchange = (e) => setVae(e.target.value);
+  $('#te-select').onchange = (e) => { S.st.te = e.target.value; persist(); renderModelCard(); };
+  $('#qwen35').onchange = (e) => { S.st.qwen35 = e.target.checked; persist(); };
   $('#generate').onclick = () => generate(); // sin el evento: generate(st) recibe settings (variations.js)
   $('#save-config').onclick = saveCurrentConfig;
   $('#model-card').onclick = () => openPicker('checkpoint');
@@ -499,17 +503,59 @@ const MODULE_PREFER = { anima: /qwen/i };
  * @param {string} [vae]   VAE choice ('Automatic' = preferred), default the one picked in Studio
  * @returns {{mods: string[], missing: Array<{kind, label, dir}>}}  mods = module file names; [] for SDXL
  */
-function requiredModules(title = S.model, vae = S.st.vae) {
+function requiredModules(title = S.model, vae = S.st.vae, te = S.st.te) {
   const needs = archNeeds(title), a = ckptArch(title), mods = [], missing = [];
   const prefer = MODULE_PREFER[a];
   needs.forEach((n) => {
     const cands = (S.modules || []).map((m) => m.model_name)
       .filter((f) => S.compat?.modules?.[f]?.kind === n.kind && S.compat.modules[f].arch?.includes(a) && !mods.includes(f))
       .sort((x, y) => (prefer ? Number(!prefer.test(x)) - Number(!prefer.test(y)) : 0) || x.localeCompare(y));
-    const pick = n.kind === 'vae' && cands.includes(vae) ? vae : cands[0];
+    // the user's pick wins: VAE among confirmed files; TE also among unconfirmed ones (teChoices)
+    const pick = n.kind === 'vae' && cands.includes(vae) ? vae
+      : n.kind === 'te' && te !== 'Automatic' && teChoices(title).some(([f]) => f === te) ? te : cands[0];
     if (pick) mods.push(pick); else missing.push(n);
   });
   return { mods, missing };
+}
+/**
+ * Text encoders the user can pick for a checkpoint (Forge Neo modules of kind 'te').
+ * Confirmed for its architecture first, then files Studio could not identify (arch [] -> label "(?)"),
+ * so a text encoder added later can be tried even before Studio learns its layout. Files known to belong
+ * to another architecture (umt5 for Wan, Qwen3.5 4B for the Anima 3.8B extension…) are left out.
+ * @param {string} [title] checkpoint title, default the active one
+ * @returns {Array<[string, string]>}  [file name, label]; [] when the architecture needs no TE module
+ */
+function teChoices(title = S.model) {
+  if (!archNeeds(title).some((n) => n.kind === 'te')) return [];
+  const a = ckptArch(title), mods = S.compat?.modules || {};
+  const tes = (S.modules || []).map((m) => m.model_name).filter((f) => mods[f]?.kind === 'te');
+  const ok = tes.filter((f) => mods[f].arch?.includes(a)).sort();
+  const unk = tes.filter((f) => !mods[f].arch?.length).sort();
+  return [...ok.map((f) => [f, shortName(f)]), ...unk.map((f) => [f, shortName(f) + ' (?)'])];
+}
+/** True when the checkpoint is an Anima 3.8B bundle that also runs Qwen3.5 4B (forge-anima-3.8B extension). */
+const usesQwen35 = (title = S.model) => !!S.compat?.checkpoints?.[title]?.qwen35;
+/** Whether a Qwen3.5 4B file is in models/text_encoder (the extension finds it by name). */
+const hasQwen35File = () => Object.values(S.compat?.modules || {}).some((m) => m.arch?.includes('anima-qwen35'));
+/**
+ * Rebuild the Text encoder select and the Qwen3.5 switch for the active checkpoint.
+ * Hidden for architectures with their own TE (SDXL…). A saved pick that no longer fits falls back to
+ * 'Automatic' (= first confirmed file, the one requiredModules would load anyway).
+ */
+function syncTeUI() {
+  const choices = teChoices();
+  $('#te-field').hidden = !choices.length;
+  if (choices.length) {
+    if (S.st.te !== 'Automatic' && !choices.some(([f]) => f === S.st.te)) S.st.te = 'Automatic';
+    const auto = requiredModules(S.model, S.st.vae, 'Automatic').mods.find((f) => S.compat.modules[f]?.kind === 'te');
+    fillSelect('#te-select', ['Automatic', ...choices.map(([f]) => f)], [auto ? `Automático (${shortName(auto)})` : 'Automático', ...choices.map(([, l]) => l)]);
+    setSel('#te-select', S.st.te);
+  }
+  const q = usesQwen35(), file = hasQwen35File();
+  $('#qwen35-row').hidden = !q || !S.qwen35Ext;
+  const sw = $('#qwen35'); sw.checked = S.st.qwen35 && file; sw.disabled = !file;
+  $('#qwen35-row').classList.toggle('disabled', !file);
+  $('#qwen35-hint').textContent = file ? 'encoder extra del 3.8B; apagado = solo el text encoder de arriba' : 'falta qwen35_4b.safetensors en models/text_encoder';
 }
 /** One-line message for missing components, or '' when the checkpoint has all it needs. */
 function missingText(title = S.model) {
@@ -579,8 +625,10 @@ async function loadServer() {
     // Extra ADetailer detectors (e.g. an NSFW YOLO dropped in models/adetailer) become zone options
     // `model:<file>`; the built-in ones (LORA_ZONES), the -s variants and mediapipe are left out.
     S.adExtraModels = [];
+    const srvInfo = await serverModel().catch(() => null);
+    S.qwen35Ext = srvInfo?.qwen35_off !== null && srvInfo?.qwen35_off !== undefined; // forge-anima-3.8B installed
     if (S.hasAD) {
-      AD_MAX_UNITS = Number((await serverModel().catch(() => null))?.ad_max_models) || AD_MAX_UNITS;
+      AD_MAX_UNITS = Number(srvInfo?.ad_max_models) || AD_MAX_UNITS;
       const ad = await api('/adetailer/v1/ad_model').catch(() => null);
       const known = new Set(Object.values(LORA_ZONES).map((z) => z.model));
       S.adExtraModels = ((ad && ad.ad_model) || []).filter((m) => !known.has(m) && !/^mediapipe|^(face|hand|person)_yolov8s|^yolov8x-world/i.test(m));
@@ -589,7 +637,10 @@ async function loadServer() {
     S.bank = await api('/studio/api/pose-bank').catch(() => null) || { available: false, items: [] }; // Referencia -> banco
     // After a video job the server stays on the Wan checkpoint. The image side keeps working with the
     // last image model the user picked (re-loaded by ensureImageModel() before the next image job).
-    const srv = opts.sd_model_checkpoint || '';
+    // Neo may store the checkpoint without its " [hash]" suffix (e.g. picked in the classic UI): map it to the
+    // listed title, or the compat lookups (architecture, modules, TE choices) would find nothing.
+    const rawSrv = opts.sd_model_checkpoint || '';
+    const srv = (models.find((m) => m.title === rawSrv || m.title.replace(/ \[[0-9a-f]+\]$/i, '') === rawSrv || m.model_name === rawSrv.replace(/\.[^.]+$/, '')) || {}).title || rawSrv;
     const remembered = store.get('studio.imageModel', '');
     S.model = !isVideoModel(srv) ? srv : (imgModels.find((m) => m.title === remembered) || imgModels[0] || {}).title || srv;
     if (!isVideoModel(S.model)) store.set('studio.imageModel', S.model);
@@ -3754,6 +3805,10 @@ async function ensureImageModel() {
   if (!S.neo || !S.model) return;
   const srv = await serverModel().catch(() => null); if (!srv) return;
   const want = requiredModules().mods, have = srv.modules || [];
+  // Anima 3.8B: the Qwen3.5 switch is a server setting of the forge-anima-3.8B extension (null = not installed)
+  S.qwen35Ext = srv.qwen35_off !== null && srv.qwen35_off !== undefined;
+  const off = usesQwen35() && !S.st.qwen35;
+  if (S.qwen35Ext && srv.qwen35_off !== off) await api('/sdapi/v1/options', { anima38_qwen35_off: off });
   const same = want.length === have.length && want.every((m) => have.includes(m));
   if (srv.title === S.model && same) return;
   await api('/studio/api/switch-checkpoint', { title: S.model, modules: want });

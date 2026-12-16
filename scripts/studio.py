@@ -713,6 +713,10 @@ def _model_profile(path: str, name: str) -> dict:
     md, keys = _st_header(path) if path.lower().endswith(".safetensors") else ({}, [])
     arch = _detect_arch(md, keys, os.path.basename(path))
     prof = {"arch": arch, "family": _detect_family(md, os.path.basename(path)) if arch == "sdxl" else ""}
+    # Anima 3.8B bundles (Semantic Connector v2) also run Qwen3.5 4B through the forge-anima-3.8B
+    # extension; the UI offers "with / without Qwen3.5" for them (see ANIMA38_ARCHITECTURE).
+    if arch == "anima" and (md or {}).get("architecture") == ANIMA38_ARCHITECTURE:
+        prof["qwen35"] = True
     with _header_lock:
         _header_cache[path] = (st.st_mtime, st.st_size, prof)
     return prof
@@ -731,6 +735,11 @@ ARCH_NEEDS = {
         {"kind": "vae", "label": "VAE Qwen-Image o Wan 2.1 (qwen_image_vae)", "dir": "models/VAE"},
     ],
 }
+
+# safetensors metadata "architecture" of Anima 3.8B v2 bundles (lylogummy/Anima-3.8B v1.1+). Their
+# extra text encoder (Qwen3.5 4B) is loaded by the forge-anima-3.8B extension, not as a Neo module:
+# Studio only reports whether that file exists (module kind "te", arch ["anima-qwen35"]).
+ANIMA38_ARCHITECTURE = "anima_3_8b_semantic_connector_v2_bundle"
 
 _module_cache = {}  # path -> (mtime, size, {"kind", "arch"}); guarded by _header_lock
 
@@ -770,7 +779,13 @@ def _detect_module(shapes: dict, name: str, path: str) -> dict:
         return {"kind": "vae", "arch": ["wan", "anima"] if dec3d[1] == 16 else []}
     emb = find("embed_tokens.weight")
     if emb and len(emb) == 2:
-        return {"kind": "te", "arch": ["anima"] if emb[1] == 1024 else []}
+        # Qwen3 0.6B (hidden 1024) = Anima's own TE; Qwen3.5 4B (vocab 248320, hidden 2560) = the
+        # Anima 3.8B extension's encoder (never loaded as a Neo module, see ANIMA38_ARCHITECTURE)
+        if emb[1] == 1024:
+            return {"kind": "te", "arch": ["anima"]}
+        if emb == [248320, 2560]:
+            return {"kind": "te", "arch": ["anima-qwen35"]}
+        return {"kind": "te", "arch": []}
     shared = find("shared.weight")
     if shared and len(shared) == 2:
         return {"kind": "te", "arch": {256384: ["wan"], 32128: ["flux"]}.get(shared[0], [])}
@@ -788,6 +803,8 @@ def _detect_module(shapes: dict, name: str, path: str) -> dict:
         if "flux" in n or n.startswith("ae."):
             return {"kind": "vae", "arch": ["flux"]}
         return {"kind": "vae", "arch": []}
+    if re.search(r"qwen35_4b|qwen3\.5-4b|qwen3_5_4b", n):  # same names the extension looks for
+        return {"kind": "te", "arch": ["anima-qwen35"]}
     if re.search(r"qwen_?3_?0\.?6b|qwen3.?0\.?6", n):
         return {"kind": "te", "arch": ["anima"]}
     if "umt5" in n:
@@ -1307,6 +1324,8 @@ def on_app_started(_demo, app: FastAPI):
         """Checkpoint and VAE/TE modules the server will use for the next generation."""
         mods = [os.path.basename(m) for m in (getattr(shared.opts, "forge_additional_modules", None) or [])]
         return {"title": shared.opts.sd_model_checkpoint, "modules": mods, "neo": _neo_main_entry() is not None,
+                # forge-anima-3.8B setting (None = extension not installed): Qwen3.5 off on 3.8B bundles
+                "qwen35_off": shared.opts.data.get("anima38_qwen35_off") if "anima38_qwen35_off" in shared.opts.data_labels else None,
                 # /sdapi/v1/options does not list ADetailer's settings; same default ADetailer uses
                 "ad_max_models": shared.opts.data.get("ad_max_models", 2)}
 
